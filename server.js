@@ -82,13 +82,37 @@ function sendRoomState(room) {
   });
 }
 
+function getRoomsSummary() {
+  return Array.from(rooms.values()).map(r => ({
+    code: r.code,
+    count: r.clients.size,
+    phase: r.phase,
+    players: Array.from(r.clients.keys()).sort(),
+  }));
+}
+
+function broadcastRoomsList() {
+  const payload = JSON.stringify({ type: 'rooms_list', rooms: getRoomsSummary() });
+  for (const c of wss.clients) {
+    if (c.readyState === 1) c.send(payload);
+  }
+}
+
 wss.on('connection', (ws) => {
   let curRoom = null;
   let playerId = null;
 
+  // 刚连接即下发当前房间列表
+  send(ws, { type: 'rooms_list', rooms: getRoomsSummary() });
+
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
+
+    if (msg.type === 'list_rooms') {
+      send(ws, { type: 'rooms_list', rooms: getRoomsSummary() });
+      return;
+    }
 
     if (msg.type === 'create_room') {
       const code = makeCode();
@@ -103,6 +127,7 @@ wss.on('connection', (ws) => {
       rooms.set(code, curRoom);
       send(ws, { type: 'joined', code, playerId: 1 });
       sendRoomState(curRoom);
+      broadcastRoomsList();
       return;
     }
 
@@ -116,6 +141,7 @@ wss.on('connection', (ws) => {
       room.clients.set(playerId, ws);
       send(ws, { type: 'joined', code, playerId });
       sendRoomState(room);
+      broadcastRoomsList();
       return;
     }
 
@@ -126,6 +152,7 @@ wss.on('connection', (ws) => {
         curRoom.ready[playerId] = false;
         if (curRoom.clients.size === 0) rooms.delete(curRoom.code);
         else sendRoomState(curRoom);
+        broadcastRoomsList();
       }
       curRoom = null;
       playerId = null;
@@ -198,6 +225,7 @@ wss.on('connection', (ws) => {
       curRoom.ready[playerId] = false;
       if (curRoom.clients.size === 0) rooms.delete(curRoom.code);
       else sendRoomState(curRoom);
+      broadcastRoomsList();
     }
   });
 });
