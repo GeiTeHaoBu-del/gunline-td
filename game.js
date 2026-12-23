@@ -150,6 +150,8 @@ function preloadAllSprites() {
   for (const w of WEAPONS) loadSprite(weaponImgSrc(w.id));
   for (const k of ['swarm', 'heavy', 'stealth', 'fast', 'split', 'healer']) loadSprite(`assets/enemies/enemy_${k}.png`);
   for (const w of [5, 10, 15, 20, 25]) loadSprite(`assets/enemies/boss_${w}.png`);
+  for (const s of [1, 2, 3]) loadSprite(`assets/summons/s_${s}.png`);
+  for (const t of [1, 2, 3]) for (const f of [0, 1]) loadSprite(`assets/mechs/mk${t}_f${f}.png`);
 }
 function drawSharpImg(img, x, y, size) {
   if (!img || !img._ok) return false;
@@ -373,6 +375,8 @@ function createInitialState() {
     zones: [],
     mines: [],
     turrets: [],
+    summons: [],
+    fusedMech: null,
     particles: [],
     floats: [],
     spawnQueue: [],
@@ -455,7 +459,15 @@ function makeWeaponInst(defId, star = 1) {
 }
 
 function hasHex(id) { return state.hexes.includes(id); }
-function getMaxPop() { return Math.min(MAX_POP_CAP, state.level + (hasHex('h_expand') ? 2 : 0)); }
+function isMechFusionActive() {
+  const units = getBoardUnits();
+  if (units.length < 3) return false;
+  return units.every(b => UNIT_MAP[b.unit.defId].traits.includes('机甲'));
+}
+function getMaxPop() {
+  const raw = Math.min(MAX_POP_CAP, state.level + (hasHex('h_expand') ? 2 : 0));
+  return isMechFusionActive() ? Math.min(10, raw) : raw;
+}
 function getBoardUnits() {
   return Object.entries(state.board).map(([key, unit]) => {
     const [c, r] = key.split(',').map(Number);
@@ -830,8 +842,33 @@ function startWaveLocal() {
   state.killCounterForSupplier = 0;
   state.mines = [];
   state.turrets = [];
+  state.summons = [];
+  state.fusedMech = null;
   state.zones = [];
   state.beams = [];
+
+  if (isMechFusionActive()) {
+    const units = getBoardUnits();
+    const count = units.length;
+    const tier = count >= 10 ? 3 : count >= 6 ? 2 : 1;
+    let totalHp = 0, totalDmg = 0, maxArm = 0.35;
+    const traits = new Set();
+    for (const { unit } of units) {
+      totalHp += unit.maxHp;
+      maxArm = Math.max(maxArm, UNIT_MAP[unit.defId].armor);
+      const wd = unit.weapon ? WEAPON_MAP[unit.weapon.defId] : DEFAULT_MELEE_WEAPON;
+      totalDmg += wd.dmg * Math.pow(1.4, unit.weapon ? unit.weapon.star - 1 : 0);
+      if (wd.traits) wd.traits.forEach(t => traits.add(t));
+    }
+    const mid = WAYPOINTS[Math.min(WAYPOINTS.length - 1, Math.floor(WAYPOINTS.length * 0.45))];
+    state.fusedMech = {
+      tier, count, x: mid.x, y: mid.y, hp: totalHp * (tier === 3 ? 1.8 : 1.35), maxHp: totalHp * (tier === 3 ? 1.8 : 1.35),
+      armor: Math.min(0.75, maxArm + tier * 0.08), block: 20,
+      dmg: Math.max(45, totalDmg * 0.85), cd: 0, rate: 1.5 + tier * 0.6,
+      angle: 0, facing: 1, frame: 0, animT: 0, traits: Array.from(traits),
+    };
+    showBanner(`机甲融合启动！Mk-${tier === 3 ? 'III 终极巨神' : tier === 2 ? 'II 重装机甲' : 'I 轻型机甲'}（${count}体合体 / 20阻挡）`);
+  }
 
   const engTier = state.syn.unitActive['工兵'] || 0;
   if (engTier >= 4) {
@@ -1131,6 +1168,7 @@ function dealDamage(enemy, rawDmg, opts = {}) {
   }
   let dmg = rawDmg;
   let isComboHit = !!opts.isCombo;
+  const hasBurnOrCold = enemy.burnT > 0 || enemy.slowT > 0;
   const stats = opts.stats;
 
   // 集火印记（哨兵/雷达官）
@@ -1181,6 +1219,7 @@ function dealDamage(enemy, rawDmg, opts = {}) {
   dmg = Math.max(1, dmg);
   if (enemy.shield > 0) { const abs = Math.min(enemy.shield, dmg); enemy.shield -= abs; dmg -= abs; }
   enemy.hp -= dmg;
+  if (hasBurnOrCold) enemy._hadReaction = true;
   if (isComboHit) {
     recordStatDmg({ ...opts, stats: opts.stats ? { ...opts.stats, shares: { base: 0.55, buff: 0, syn: 0, fx: 0, combo: 0.45 } } : undefined }, dmg, false);
   } else {
@@ -1191,13 +1230,64 @@ function dealDamage(enemy, rawDmg, opts = {}) {
   if (state.floats.length < 70 && (!opts.dot || Math.random() < 0.35)) {
     state.floats.push({ x: enemy.x + (Math.random()-0.5)*10, y: enemy.y - enemy.radius - 3, text: Math.round(dmg) + (crit ? '!' : ''), color: opts.trueDmg ? '#fde047' : crit ? '#fbbf24' : '#e2e8f0', size: crit ? 13 : 10, life: 0.6 });
   }
-  if (enemy.hp <= 0) { onEnemyKilled(enemy, opts); return true; }
+  if (enemy.hp <= 0) {
+    if (forceExecCrit && opts.shooter) opts.shooter.cd = 0;
+    onEnemyKilled(enemy, opts);
+    return true;
+  }
   return false;
+}
+
+function spawnSummon(x, y, star = 1, bonus = 1, owner = 1) {
+  const synT = state.syn.unitActive['召唤'] || 0;
+  const mult = (synT >= 2 ? 1.35 : 1.0) * bonus * Math.pow(2.4, star - 1);
+  state.summons.push({
+    uid: nextUid(), star, owner, x, y,
+    hp: 260 * mult, maxHp: 260 * mult, dmg: 32 * mult,
+    cd: 0, range: star === 3 ? 260 : 120, speed: 55,
+  });
+  tryMergeSummons();
+}
+function tryMergeSummons() {
+  const synT = state.syn.unitActive['召唤'] || 0;
+  if (synT < 4) return;
+  let merged = true;
+  while (merged) {
+    merged = false;
+    const maxStar = synT >= 6 ? 2 : 1;
+    for (let s = 1; s <= maxStar; s++) {
+      const list = state.summons.filter(m => m.star === s && m.hp > 0);
+      if (list.length >= 3) {
+        const keep = list[0];
+        const dropIds = new Set([list[1].uid, list[2].uid]);
+        state.summons = state.summons.filter(m => !dropIds.has(m.uid));
+        keep.star = s + 1;
+        keep.maxHp *= 2.4; keep.hp = keep.maxHp; keep.dmg *= 2.4;
+        keep.range = keep.star === 3 ? 280 : 140;
+        spawnRing(keep.x, keep.y, 44, keep.star === 3 ? '#fbbf24' : '#38bdf8');
+        state.floats.push({ x: keep.x, y: keep.y - 24, text: `小兵${keep.star}★进化!`, color: '#4ade80', size: 11, life: 0.9 });
+        merged = true; break;
+      }
+    }
+  }
 }
 
 function onEnemyKilled(e, opts) {
   state.gold += e.reward;
   spawnBurst(e.x, e.y, e.boss ? 24 : 7, e.color);
+  if (opts && opts.weapon && opts.weapon.defId === 'w_necro') {
+    const star = opts.weapon.star >= 3 ? 2 : 1;
+    const bonus = opts.weapon.mods.includes('B') ? 1.4 : 1.0;
+    spawnSummon(e.x, e.y, star, bonus, opts.owner || 1);
+    if (opts.weapon.mods.includes('A') && Math.random() < 0.45) spawnSummon(e.x + 12, e.y, 1, bonus, opts.owner || 1);
+  }
+  if (e._hadReaction) {
+    const targets = state.enemies.filter(o => o.hp > 0 && o.uid !== e.uid && Math.hypot(o.x - e.x, o.y - e.y) < 110).slice(0, 2);
+    for (const o of targets) {
+      if (e.burnT > 0) { o.burnDps = Math.max(o.burnDps, 25); o.burnT = 2.5; }
+      if (e.slowT > 0) { o.slow = Math.max(o.slow, 0.35); o.slowT = 2.5; }
+    }
+  }
   if (state.supplierGoldThisWave < 2 && getBoardUnits().some(b => !b.unit.dead && b.unit.defId === 'u_supplier')) {
     state.killCounterForSupplier++;
     if (state.killCounterForSupplier >= 16) {
@@ -1229,6 +1319,17 @@ function damageUnit(entry, rawAtk) {
   const dmg = Math.max(1, rawAtk * (1 - stats.unitArmor));
   u.hp -= dmg;
   u.hitFlash = 0.14;
+  u.hitsTaken = (u.hitsTaken || 0) + 1;
+  if (UNIT_MAP[u.defId].role === 'melee' && UNIT_MAP[u.defId].traits.includes('重装') && u.hitsTaken % 5 === 0) {
+    spawnRing(entry.x, entry.y, 75, '#cd7f32');
+    state.floats.push({ x: entry.x, y: entry.y - 30, text: '棘甲反震!', color: '#fbbf24', size: 10, life: 0.65 });
+    for (const e of state.enemies) {
+      if (e.hp > 0 && Math.hypot(e.x - entry.x, e.y - entry.y) < 75) {
+        e.shred = Math.max(e.shred, 0.2); e.shredT = 3; applyKnockback(e, 24);
+        dealDamage(e, 55, { owner: entry.owner || 1, isFx: true });
+      }
+    }
+  }
   state.floats.push({ x: entry.x + (Math.random()-0.5)*10, y: entry.y - 26, text: `-${Math.round(dmg)}`, color: '#f87171', size: 10, life: 0.55 });
   spawnBurst(entry.x, entry.y, 3, '#ef4444');
   if (u.hp <= 0) {
@@ -1257,7 +1358,26 @@ function fireWeapon(entry, stats, target, dmgScale = 1) {
 
   const forceCrit = (stats.udef.id === 'u_militia' && unit.shotCount % 5 === 0);
   const dmgBase = stats.dmg * dmgScale;
-  const commonOpts = { owner: entry.owner || 1, stats, weapon: w, critChance: stats.critChance, critMult: stats.critMult, armorPen: stats.armorPen, forceCrit };
+  const commonOpts = { owner: entry.owner || 1, shooter: unit, stats, weapon: w, critChance: stats.critChance, critMult: stats.critMult, armorPen: stats.armorPen, forceCrit };
+
+  if (wdef.type === 'summoner') {
+    const cnt = w && w.star >= 3 ? 2 : 1;
+    const bonus = w && w.mods.includes('B') ? 1.45 : 1.0;
+    const nearWp = WAYPOINTS.reduce((best, p) => Math.hypot(p.x - entry.x, p.y - entry.y) < Math.hypot(best.x - entry.x, best.y - entry.y) ? p : best, WAYPOINTS[0]);
+    for (let i = 0; i < cnt; i++) {
+      spawnSummon(nearWp.x + (Math.random()-0.5)*16, nearWp.y + (Math.random()-0.5)*16, w && w.star >= 3 ? 2 : 1, bonus, entry.owner || 1);
+    }
+    spawnRing(nearWp.x, nearWp.y, 32, '#4ade80');
+    return;
+  }
+
+  if (wdef.traits.includes('机枪') && unit.shotCount % 30 === 0) {
+    state.floats.push({ x: entry.x, y: entry.y - 32, text: '过热齐射!', color: '#fb923c', size: 11, life: 0.7 });
+    for (let k = -3; k <= 3; k++) {
+      const a = unit.angle + k * 0.14;
+      state.projectiles.push({ x: entry.x, y: entry.y, vx: Math.cos(a)*500, vy: Math.sin(a)*500, dmg: dmgBase * 1.4, flameInfused: true, color: '#fb923c', life: 0.7, hit: new Set(), weapon: w, opts: { ...commonOpts, isFx: true } });
+    }
+  }
 
   const mx = entry.x + Math.cos(unit.angle) * 20, my = entry.y + Math.sin(unit.angle) * 20;
   spawnBurst(mx, my, 3, wdef.color);
@@ -1286,10 +1406,11 @@ function fireWeapon(entry, stats, target, dmgScale = 1) {
   }
   if (wdef.type === 'laser') {
     const isSplit = !!(w && w.mods && w.mods.includes('B'));
+    const lockBonus = (unit.lastTargetUid === target.uid && unit.spinStacks >= 3) ? target.hp * 0.05 : 0;
     state.beams.push({ x1: target.x, y1: 0, x2: target.x, y2: target.y, color: '#fde047', width: 12, life: 0.3, kind: 'satellite' });
     spawnRing(target.x, target.y, 44, '#fde047');
-    state.floats.push({ x: target.x, y: target.y - 36, text: '主', color: '#fde047', size: 11, life: 0.38 });
-    dealDamage(target, dmgBase, { ...commonOpts, trueDmg: true });
+    state.floats.push({ x: target.x, y: target.y - 36, text: lockBonus > 0 ? '主·锁定' : '主', color: '#fde047', size: 11, life: 0.38 });
+    dealDamage(target, dmgBase + lockBonus, { ...commonOpts, trueDmg: true });
     if (isSplit) {
       const subs = state.enemies.filter(o => o.hp > 0 && o.uid !== target.uid).slice(0, 2);
       subs.forEach((st, i) => {
@@ -1520,6 +1641,7 @@ function update(dt) {
     u.skillTimer += simDt;
 
     const udef = UNIT_MAP[u.defId];
+    if (state.fusedMech) continue;
     // 辅助/指挥周期治疗附近友军
     if (udef.role === 'support' && u.skillTimer >= 2.2) {
       u.skillTimer = 0;
@@ -1558,6 +1680,57 @@ function update(dt) {
     }
   }
 
+  // 召唤小兵行走与战斗
+  for (const m of state.summons) {
+    if (m.hp <= 0) continue;
+    const target = state.enemies.find(e => e.hp > 0 && Math.hypot(e.x - m.x, e.y - m.y) < m.range);
+    if (target) {
+      m.cd -= simDt;
+      if (m.cd <= 0) {
+        m.cd = m.star === 3 ? 0.45 : 0.75;
+        const a = Math.atan2(target.y - m.y, target.x - m.x);
+        state.projectiles.push({ x: m.x, y: m.y, vx: Math.cos(a)*500, vy: Math.sin(a)*500, dmg: m.dmg, color: m.star === 3 ? '#fbbf24' : '#4ade80', life: 0.6, hit: new Set(), opts: { owner: m.owner, isFx: true } });
+      }
+    } else {
+      const lead = state.enemies.find(e => e.hp > 0);
+      if (lead) {
+        const d = Math.hypot(lead.x - m.x, lead.y - m.y);
+        if (d > 24) { m.x += ((lead.x - m.x)/d)*m.speed*simDt; m.y += ((lead.y - m.y)/d)*m.speed*simDt; }
+      }
+    }
+  }
+  state.summons = state.summons.filter(m => m.hp > 0);
+
+  // 融合机甲巡逻行走、转身朝向敌人、20阻挡、无限弹射 + 每秒存在增伤1%
+  if (state.fusedMech && state.fusedMech.hp > 0) {
+    const fm = state.fusedMech;
+    fm.animT += simDt;
+    if (fm.animT >= 0.28) { fm.animT = 0; fm.frame = 1 - fm.frame; }
+    const target = state.enemies.find(e => e.hp > 0);
+    if (target) {
+      fm.facing = target.x >= fm.x ? 1 : -1;
+      const d = Math.hypot(target.x - fm.x, target.y - fm.y);
+      if (d > 75) { fm.x += ((target.x - fm.x)/d)*42*simDt; fm.y += ((target.y - fm.y)/d)*42*simDt; }
+      let blocked = 0;
+      for (const e of state.enemies) {
+        if (e.hp > 0 && blocked < fm.block && Math.hypot(e.x - fm.x, e.y - fm.y) < 52) {
+          e.blockedBy = -999; blocked++;
+        }
+      }
+      fm.cd -= simDt;
+      if (fm.cd <= 0 && d < 320) {
+        fm.cd = 1 / fm.rate;
+        const a = Math.atan2(target.y - fm.y, target.x - fm.x);
+        state.projectiles.push({
+          x: fm.x, y: fm.y, vx: Math.cos(a)*540, vy: Math.sin(a)*540,
+          dmg: fm.dmg, bounces: 99, flightTime: 0, growthPerSec: 0.01,
+          color: fm.tier === 3 ? '#fbbf24' : '#38bdf8', life: 4.5, hit: new Set(),
+          opts: { owner: 1, isCombo: true },
+        });
+      }
+    }
+  }
+
   // 自动炮塔
   for (const tur of state.turrets) {
     tur.cd -= simDt;
@@ -1581,12 +1754,19 @@ function update(dt) {
       p.y = p.startY + (p.ty - p.startY) * cl;
       if (p.t >= 1) {
         p.life = 0; spawnRing(p.tx, p.ty, p.splash, '#ef4444'); spawnBurst(p.tx, p.ty, 12, '#f97316');
-        for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.tx, e.y - p.ty) < p.splash) dealDamage(e, p.dmg, { ...(p.opts || {}), isAoe: true });
+        for (const e of state.enemies) {
+          if (e.hp > 0 && !e.boss && !e.blockedBy) {
+            const dd = Math.hypot(p.tx - e.x, p.ty - e.y);
+            if (dd < p.splash * 1.25 && dd > 8) { e.x += ((p.tx - e.x)/dd)*22; e.y += ((p.ty - e.y)/dd)*22; }
+          }
+          if (e.hp > 0 && Math.hypot(e.x - p.tx, e.y - p.ty) < p.splash) dealDamage(e, p.dmg, { ...(p.opts || {}), isAoe: true });
+        }
       }
       continue;
     }
     if (p.type === 'orb') {
-      p.x += p.vx * simDt; p.y += p.vy * simDt; p.hitTick -= simDt;
+      p.x += p.vx * simDt; p.y += p.vy * simDt;
+    if (p.growthPerSec) { p.flightTime = (p.flightTime || 0) + simDt; } p.hitTick -= simDt;
       if (p.hitTick <= 0) { p.hitTick = 0.25; for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.x, e.y - p.y) < p.splash) dealDamage(e, p.dmg * 0.5, { ...(p.opts || {}), isAoe: true }); }
       continue;
     }
@@ -1594,6 +1774,7 @@ function update(dt) {
       let t = state.enemies.find(e => e.uid === p.targetUid && e.hp > 0) || state.enemies.find(e => e.hp > 0);
       if (t) { const a = Math.atan2(t.y - p.y, t.x - p.x); p.vx = Math.cos(a)*p.speed; p.vy = Math.sin(a)*p.speed; }
       p.x += p.vx * simDt; p.y += p.vy * simDt;
+    if (p.growthPerSec) { p.flightTime = (p.flightTime || 0) + simDt; }
       if (t && Math.hypot(t.x - p.x, t.y - p.y) < t.radius + 10) {
         p.life = 0; spawnRing(p.x, p.y, p.splash || 50, p.color);
         for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.x, e.y - p.y) < (p.splash || 50)) dealDamage(e, p.dmg, { ...(p.opts || {}), isAoe: true });
@@ -1601,6 +1782,7 @@ function update(dt) {
       continue;
     }
     p.x += p.vx * simDt; p.y += p.vy * simDt;
+    if (p.growthPerSec) { p.flightTime = (p.flightTime || 0) + simDt; }
     // 火箭尾烟像素粒
     if (p.homing && Math.random() < 0.85) {
       state.particles.push({ x: p.x, y: p.y, vx: (Math.random()-0.5)*16, vy: (Math.random()-0.5)*16, r: 4, color: Math.random() < 0.35 ? '#fb923c' : '#cbd5e1', life: 0.3 });
@@ -1628,11 +1810,12 @@ function update(dt) {
         }
         if (p.knockback) applyKnockback(e, p.knockback);
         if (p.slowOnHit) { e.slow = Math.max(e.slow, p.slowOnHit); e.slowT = 1.2; }
+        const flightMult = p.growthPerSec ? (1 + (p.flightTime || 0) * p.growthPerSec) : 1;
         if (p.splash > 0) {
           spawnRing(p.x, p.y, p.splash, '#fb923c');
-          for (const o of state.enemies) if (o.hp > 0 && Math.hypot(o.x - p.x, o.y - p.y) < p.splash) dealDamage(o, p.dmg * 0.7, { ...(p.opts || {}), isAoe: true });
+          for (const o of state.enemies) if (o.hp > 0 && Math.hypot(o.x - p.x, o.y - p.y) < p.splash) dealDamage(o, p.dmg * 0.7 * flightMult, { ...(p.opts || {}), isAoe: true });
         } else {
-          dealDamage(e, p.dmg, p.opts || {});
+          dealDamage(e, p.dmg * flightMult, p.opts || {});
         }
         if (p.splitOnHit && !p.isSplitChild) {
           for (let k = 0; k < 4; k++) {
@@ -1833,8 +2016,27 @@ function draw() {
     ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.strokeRect(tur.x - 8, tur.y - 8, 16, 16);
   }
 
-  // 棋盘角色（方形满幅像素头像 + 等级光效 + 血条 + 阻挡角标 + 武器角标 + P1/P2徽章）
+  for (const m of state.summons) {
+    const sz = m.star === 3 ? 42 : m.star === 2 ? 32 : 24;
+    drawSharpImg(loadSprite(`assets/summons/s_${m.star}.png`), m.x - sz / 2, m.y - sz / 2, sz);
+    ctx.fillStyle = '#05070b'; ctx.fillRect(m.x - 12, m.y - sz / 2 - 5, 24, 3);
+    ctx.fillStyle = '#4ade80'; ctx.fillRect(m.x - 12, m.y - sz / 2 - 5, 24 * (m.hp / m.maxHp), 3);
+  }
+
+  if (state.fusedMech && state.fusedMech.hp > 0) {
+    const fm = state.fusedMech;
+    const sz = fm.tier === 3 ? 116 : fm.tier === 2 ? 88 : 66;
+    ctx.save();
+    ctx.translate(fm.x, fm.y);
+    ctx.scale(fm.facing, 1);
+    drawSharpImg(loadSprite(`assets/mechs/mk${fm.tier}_f${fm.frame}.png`), -sz / 2, -sz / 2, sz);
+    ctx.restore();
+    ctx.fillStyle = '#f43f5e'; ctx.font = 'bold 11px Consolas, monospace'; ctx.textAlign = 'center';
+    ctx.fillText(`Mk-${fm.tier === 3 ? 'III' : fm.tier === 2 ? 'II' : 'I'} 融合机甲`, fm.x, fm.y - sz / 2 - 6);
+  }
+
   for (const entry of getAllRenderUnits()) {
+    if (state.phase === 'battle' && state.fusedMech) continue;
     const { x, y, key, unit, owner, isMine } = entry;
     const udef = UNIT_MAP[unit.defId];
     const isSel = state.selected && state.selected.kind === 'board' && state.selected.key === key;
@@ -2590,6 +2792,8 @@ function renderCodex(tab = 'units') {
     body.innerHTML = HEXES.map(h => `<div class="codex-item hex-tier-${h.tier}"><div class="codex-item-head"><span>${h.name}</span><span class="hex-pill ${h.tier}">${tierName[h.tier] || h.tier}</span></div><div class="codex-item-desc">${h.desc}</div></div>`).join('');
   } else if (tab === 'mechanics') {
     body.innerHTML = MECHANICS.map(m => `<div class="codex-item" style="border-color:${m.color}"><div class="codex-item-head"><span style="color:${m.color}">${m.name}</span><span class="trait-chip" style="border-color:${m.color};color:${m.color}">${m.cat}</span></div><div class="codex-item-desc">${m.desc}</div></div>`).join('');
+  } else if (tab === 'teams') {
+    body.innerHTML = TEAMS.map(t => `<div class="codex-item" style="border-color:${t.color}"><div class="codex-item-head"><span style="color:${t.color}">${t.name}</span><span class="trait-chip" style="border-color:${t.color};color:${t.color}">${t.tiles}</span></div><div class="codex-item-desc"><b>核心：</b>${t.core}<br>${t.desc}</div></div>`).join('');
   } else {
     body.innerHTML = [...Object.values(UNIT_TRAITS), ...Object.values(WEAPON_TRAITS)].map(t => `<div class="codex-item"><div class="codex-item-head"><span style="color:${t.color}">${t.id}</span><span>${t.thresholds.join('/')}</span></div><div class="codex-item-desc">${t.desc}</div></div>`).join('');
   }

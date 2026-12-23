@@ -84,6 +84,16 @@ const UNIT_TRAITS = {
     desc: '(2/4/6) 指挥周围光环：攻速+12%/22%/35%，伤害+10%/18%/28%，持续微治疗',
     color: '#a78bfa',
   },
+  '召唤': {
+    id: '召唤', thresholds: [2, 4, 6],
+    desc: '(2) 召唤小兵攻血+35%；(4) 小兵3合1进化为2★精英；(6) 2★小兵可再3合1为3★超级指挥兵！',
+    color: '#4ade80',
+  },
+  '机甲': {
+    id: '机甲', thresholds: [3, 6, 10],
+    desc: '【全员机甲且≥3】开战融合！人口上限锁10。3~5小/6~9中/10终极巨神，继承全员武器特性，道路行走20阻挡！',
+    color: '#f43f5e',
+  },
 };
 
 // 武器羁绊（允许同名叠加）
@@ -124,33 +134,33 @@ const WEAPON_TRAITS = {
 const UNITS = [
   // 1费 (5)
   { id: 'u_militia', name: '民兵', cost: 1, role: 'melee', hp: 520, armor: 0.28, block: 2, traits: ['尖兵'], icon: '🪖', asMult: 1.0, dmgMult: 1.0, rangeBonus: 0, skill: '稳步射击：路径阻挡2人，每第5次攻击必暴击' },
-  { id: 'u_sentry', name: '哨兵', cost: 1, role: 'ranged', hp: 200, armor: 0.08, block: 0, traits: ['侦察'], icon: '👁', asMult: 1.02, dmgMult: 0.96, rangeBonus: 0.15, antiStealth: true, skill: '鹰眼：自带反隐，命中附加12%易伤' },
-  { id: 'u_mechanic', name: '修理工', cost: 1, role: 'melee', hp: 460, armor: 0.25, block: 2, traits: ['工兵'], icon: '🔧', asMult: 1.15, dmgMult: 0.95, rangeBonus: 0, skill: '快速上膛：阻挡2人，开战前10s攻速+25%' },
-  { id: 'u_supplier', name: '补给员', cost: 1, role: 'support', hp: 180, armor: 0.06, block: 0, traits: ['后勤'], icon: '📦', asMult: 0.9, dmgMult: 0.85, rangeBonus: 0, skill: '战地搜刮(禁枪)：每击杀16怪+1金(每波限2)，微疗附近友军' },
-  { id: 'u_shield', name: '盾卫', cost: 1, role: 'melee', hp: 720, armor: 0.42, block: 3, traits: ['重装'], icon: '🛡', asMult: 0.88, dmgMult: 1.05, rangeBonus: -0.05, skill: '镇压重盾：高甲阻挡3人，攻击附带0.6s减速' },
+  { id: 'u_sentry', name: '哨兵', cost: 1, role: 'ranged', hp: 200, armor: 0.08, block: 0, traits: ['侦察'], icon: '👁', asMult: 1.02, dmgMult: 0.96, rangeBonus: 0.15, antiStealth: true, skill: '鹰眼：自带反隐，命中挂【集火印记】' },
+  { id: 'u_mechanic', name: '修理工', cost: 1, role: 'melee', hp: 460, armor: 0.25, block: 2, traits: ['工兵', '机甲', '召唤'], icon: '🔧', asMult: 1.15, dmgMult: 0.95, rangeBonus: 0, skill: '快速上膛：阻挡2人，开战前10s攻速+25%' },
+  { id: 'u_supplier', name: '补给员', cost: 1, role: 'support', hp: 180, armor: 0.06, block: 0, traits: ['后勤', '召唤'], icon: '📦', asMult: 0.9, dmgMult: 0.85, rangeBonus: 0, skill: '战地搜刮(禁枪)：每击杀16怪+1金(每波限2)，微疗友军' },
+  { id: 'u_shield', name: '盾卫', cost: 1, role: 'melee', hp: 720, armor: 0.42, block: 3, traits: ['重装', '机甲'], icon: '🛡', asMult: 0.88, dmgMult: 1.05, rangeBonus: -0.05, skill: '镇压重盾：高甲阻挡3人，附带减速' },
 
   // 2费 (5)
   { id: 'u_assault', name: '突击手', cost: 2, role: 'ranged', hp: 250, armor: 0.12, block: 0, traits: ['尖兵', '侦察'], icon: '⚡', asMult: 1.18, dmgMult: 1.08, rangeBonus: 0.05, skill: '连击本能：每攻击4次射出1发副弹' },
-  { id: 'u_demo', name: '爆破兵', cost: 2, role: 'melee', hp: 680, armor: 0.35, block: 2, traits: ['工兵', '重装'], icon: '💣', asMult: 0.9, dmgMult: 1.28, rangeBonus: 0.05, aoeMult: 0.2, skill: '高爆改良：阻挡2人，爆炸/溅射半径+20%' },
-  { id: 'u_quartermaster', name: '军需官', cost: 2, role: 'support', hp: 220, armor: 0.08, block: 0, traits: ['后勤', '指挥'], icon: '🎖', asMult: 0.95, dmgMult: 0.9, rangeBonus: 0, skill: '补给线(禁枪)：相邻友军伤+12%并持续回血' },
+  { id: 'u_demo', name: '爆破兵', cost: 2, role: 'melee', hp: 680, armor: 0.35, block: 2, traits: ['工兵', '重装', '机甲'], icon: '💣', asMult: 0.9, dmgMult: 1.28, rangeBonus: 0.05, aoeMult: 0.2, skill: '高爆改良：阻挡2人，每3枪变高爆溅射' },
+  { id: 'u_quartermaster', name: '军需官', cost: 2, role: 'support', hp: 220, armor: 0.08, block: 0, traits: ['后勤', '指挥', '召唤'], icon: '🎖', asMult: 0.95, dmgMult: 0.9, rangeBonus: 0, skill: '补给线(禁枪)：相邻友军伤+12%并持续回血' },
   { id: 'u_sniper', name: '狙击手', cost: 2, role: 'ranged', hp: 210, armor: 0.08, block: 0, traits: ['侦察', '尖兵'], icon: '🎯', asMult: 0.82, dmgMult: 1.35, rangeBonus: 0.2, antiStealth: true, skill: '屏息：每第4枪伤害+60%并破甲' },
-  { id: 'u_tech', name: '机修师', cost: 2, role: 'ranged', hp: 240, armor: 0.12, block: 0, traits: ['工兵', '后勤'], icon: '⚙', asMult: 1.05, dmgMult: 1.08, rangeBonus: 0, skill: '改装手：持2★/3★武器时攻速+18%/35%' },
+  { id: 'u_tech', name: '机修师', cost: 2, role: 'ranged', hp: 240, armor: 0.12, block: 0, traits: ['工兵', '后勤', '机甲', '召唤'], icon: '⚙', asMult: 1.05, dmgMult: 1.08, rangeBonus: 0, skill: '改装手：持2★/3★武器时攻速+18%/35%' },
 
   // 3费 (4)
-  { id: 'u_specops', name: '特种兵', cost: 3, role: 'melee', hp: 820, armor: 0.36, block: 3, traits: ['尖兵', '工兵'], icon: '🥷', asMult: 1.22, dmgMult: 1.25, rangeBonus: 0.1, skill: '超频：阻挡3人，每10s触发5s攻速+45%且穿透+1' },
-  { id: 'u_radar', name: '雷达官', cost: 3, role: 'support', hp: 240, armor: 0.1, block: 0, traits: ['侦察', '指挥'], icon: '📡', asMult: 1.0, dmgMult: 0.95, rangeBonus: 0.15, antiStealth: true, skill: '全图扫描(禁枪)：每8s暴露全图隐身并挂15%易伤' },
-  { id: 'u_armorer', name: '军械士', cost: 3, role: 'melee', hp: 980, armor: 0.45, block: 3, traits: ['重装', '后勤'], icon: '🔨', asMult: 0.92, dmgMult: 1.3, rangeBonus: 0, skill: '重弹装填：重甲阻挡3人，每第4枪伤害+50%并击退' },
+  { id: 'u_specops', name: '特种兵', cost: 3, role: 'melee', hp: 820, armor: 0.36, block: 3, traits: ['尖兵', '工兵', '机甲'], icon: '🥷', asMult: 1.22, dmgMult: 1.25, rangeBonus: 0.1, skill: '超频：阻挡3人，每10s触发5s攻速+45%且穿透+1' },
+  { id: 'u_radar', name: '雷达官', cost: 3, role: 'support', hp: 240, armor: 0.1, block: 0, traits: ['侦察', '指挥', '机甲'], icon: '📡', asMult: 1.0, dmgMult: 0.95, rangeBonus: 0.15, antiStealth: true, skill: '战术中继(禁枪)：周围友军无视掩体，每8s反隐易伤' },
+  { id: 'u_armorer', name: '军械士', cost: 3, role: 'melee', hp: 980, armor: 0.45, block: 3, traits: ['重装', '后勤', '机甲'], icon: '🔨', asMult: 0.92, dmgMult: 1.3, rangeBonus: 0, skill: '重弹装填：重甲阻挡3人，每4枪击退重弹' },
   { id: 'u_instructor', name: '教官', cost: 3, role: 'support', hp: 260, armor: 0.12, block: 0, traits: ['指挥', '尖兵'], icon: '📣', asMult: 1.0, dmgMult: 1.0, rangeBonus: 0.1, skill: '火力倾泻(禁枪)：每10s鼓舞周围2格攻速+35%暴击+20%' },
 
   // 4费 (3)
   { id: 'u_hunter', name: '猎杀者', cost: 4, role: 'ranged', hp: 310, armor: 0.14, block: 0, traits: ['尖兵', '侦察'], icon: '🐺', asMult: 1.26, dmgMult: 1.52, rangeBonus: 0.15, antiStealth: true, skill: '处决标记：对35%血以下敌人伤害+60%' },
-  { id: 'u_captain', name: '重装队长', cost: 4, role: 'melee', hp: 1450, armor: 0.5, block: 4, traits: ['重装', '指挥'], icon: '🦁', asMult: 0.95, dmgMult: 1.4, rangeBonus: 0.05, skill: '火力封锁：重甲阻挡4人，周围友军附带减速' },
-  { id: 'u_combating', name: '战斗工程师', cost: 4, role: 'support', hp: 290, armor: 0.15, block: 0, traits: ['工兵', '指挥'], icon: '🤖', asMult: 1.0, dmgMult: 1.1, rangeBonus: 0.1, skill: '自动炮塔(禁枪)：开战部署哨戒炮协助射击并修复友军' },
+  { id: 'u_captain', name: '重装队长', cost: 4, role: 'melee', hp: 1450, armor: 0.5, block: 4, traits: ['重装', '指挥', '机甲'], icon: '🦁', asMult: 0.95, dmgMult: 1.4, rangeBonus: 0.05, skill: '火力封锁：重甲阻挡4人，周围友军附带减速' },
+  { id: 'u_combating', name: '战斗工程师', cost: 4, role: 'support', hp: 290, armor: 0.15, block: 0, traits: ['工兵', '指挥', '机甲', '召唤'], icon: '🤖', asMult: 1.0, dmgMult: 1.1, rangeBonus: 0.1, skill: '自动炮塔(禁枪)：开战部署哨戒炮并持续修复友军' },
 
   // 5费 (3)
-  { id: 'u_commander', name: '传奇指挥官', cost: 5, role: 'support', hp: 380, armor: 0.2, block: 0, traits: ['指挥', '后勤'], icon: '👑', asMult: 1.1, dmgMult: 1.2, rangeBonus: 0.2, skill: '全局动员(禁枪)：全图光环+回血+每波结束+1免费刷新+1金' },
-  { id: 'u_mech', name: '终结机甲', cost: 5, role: 'melee', hp: 2200, armor: 0.58, block: 4, traits: ['重装', '工兵'], icon: '🦾', asMult: 1.0, dmgMult: 1.68, rangeBonus: 0.15, doubleShot: true, skill: '双联超载：超重甲阻挡4人，每次射出2份独立武器弹道' },
-  { id: 'u_ghost', name: '幽灵狙神', cost: 5, role: 'ranged', hp: 340, armor: 0.16, block: 0, traits: ['侦察', '尖兵'], icon: '👻', asMult: 0.96, dmgMult: 1.8, rangeBonus: 0.4, antiStealth: true, skill: '致命穿透：全图反隐，每3枪穿透能量弹附带百分比伤' },
+  { id: 'u_commander', name: '传奇指挥官', cost: 5, role: 'support', hp: 380, armor: 0.2, block: 0, traits: ['指挥', '后勤', '召唤'], icon: '👑', asMult: 1.1, dmgMult: 1.2, rangeBonus: 0.2, skill: '全局动员(禁枪)：全图光环+回血+波末送刷新与金币' },
+  { id: 'u_mech', name: '终结机甲', cost: 5, role: 'melee', hp: 2200, armor: 0.58, block: 4, traits: ['重装', '工兵', '机甲'], icon: '🦾', asMult: 1.0, dmgMult: 1.68, rangeBonus: 0.15, doubleShot: true, skill: '双联超载：超重甲阻挡4人，每次射出2份独立武器弹道' },
+  { id: 'u_ghost', name: '幽灵狙神', cost: 5, role: 'ranged', hp: 340, armor: 0.16, block: 0, traits: ['侦察', '尖兵'], icon: '👻', asMult: 0.96, dmgMult: 1.8, rangeBonus: 0.4, antiStealth: true, skill: '致命穿透：全图反隐，持元素武器变全图射程' },
 ];
 
 // 空手默认武器（近战为战术匕首，远程为小手枪）
@@ -186,7 +196,26 @@ const WEAPONS = [
   { id: 'w_tesla', name: '特斯拉电弧枪', cost: 4, traits: ['战术', '机枪'], tags: ['连锁', '范围'], icon: '🌩', type: 'chain', dmg: 76, rate: 1.8, range: 4.2, chains: 4, color: '#22d3ee', mods: { A: { name: '高压连锁', desc: '跳跃次数+4' }, B: { name: '麻痹电弧', desc: '25%几率定身0.4s' } }, star3Desc: '常驻电网持续灼烧并减速' },
   { id: 'w_railgun', name: '轨道电磁炮', cost: 5, traits: ['狙击', '重炮'], tags: ['全图', '穿透', '真伤'], icon: '☄', type: 'bullet', dmg: 380, rate: 0.58, range: 18.0, pierce: 99, splash: 1.0, speed: 1260, color: '#fbbf24', mods: { A: { name: '坍缩炮口', desc: '爆炸强力聚怪' }, B: { name: '毁灭过载', desc: '伤害+55%' } }, star3Desc: '沿线留下等离子裂隙持续真实伤害' },
   { id: 'w_plasma', name: '等离子风暴', cost: 5, traits: ['机枪', '突击'], tags: ['持续', '范围', '聚怪'], icon: '🌀', type: 'orb', dmg: 100, rate: 1.25, range: 5.5, splash: 1.3, speed: 190, color: '#c084fc', mods: { A: { name: '双生风暴', desc: '每次发射2颗能量球' }, B: { name: '引力核心', desc: '能量球持续吸怪' } }, star3Desc: '周期释放全屏高能脉冲' },
-  { id: 'w_satellite', name: '卫星激光器', cost: 5, traits: ['战术', '狙击'], tags: ['全图', '真伤', '持续'], icon: '🛰', type: 'laser', dmg: 185, rate: 1.8, range: 18.0, splash: 0.9, color: '#fde047', mods: { A: { name: '聚焦灼烧', desc: '持续照同目标伤暴涨' }, B: { name: '裂变光束', desc: '分出2道副光束' } }, star3Desc: '每8s召唤天基核爆打击' },
+  { id: 'w_satellite', name: '卫星激光器', cost: 5, traits: ['战术', '狙击'], tags: ['全图', '真伤', '持续'], icon: '🛰', type: 'laser', dmg: 150, rate: 1.8, range: 18.0, splash: 0.9, color: '#fde047', mods: { A: { name: '聚焦灼烧', desc: '持续照同目标伤暴涨' }, B: { name: '裂变光束', desc: '分出2道副光束' } }, star3Desc: '每6s召唤天基核爆打击' },
+  { id: 'w_necro', name: '招魂步枪', cost: 2, traits: ['突击', '战术'], tags: ['召唤', '连发'], icon: '🧬', type: 'bullet', dmg: 20, rate: 1.5, range: 4.0, speed: 600, color: '#4ade80', summonOnKill: true, mods: { A: { name: '双生兵源', desc: '击杀概率双倍召唤' }, B: { name: '强化基因', desc: '小兵攻血+40%' } }, star3Desc: '每击杀必召唤精英2★小兵' },
+  { id: 'w_barracks', name: '兵营信标', cost: 3, traits: ['战术'], tags: ['召唤', '无攻击'], icon: '🏴', type: 'summoner', dmg: 0, rate: 0.35, range: 12.0, color: '#4ade80', mods: { A: { name: '急速动员', desc: '召唤频率+50%' }, B: { name: '重装编制', desc: '小兵护甲与血量大幅提升' } }, star3Desc: '每次直接空投2名精英小兵' },
+];
+
+// 武器基础伤害整体下调 18%（让联动与流派成为主角）
+for (const w of WEAPONS) {
+  if (w.id !== 'w_satellite' && w.dmg > 0) w.dmg = Math.max(8, Math.round(w.dmg * 0.82));
+}
+
+// 8 套预制队伍指南
+const TEAMS = [
+  { id: 't_sniper', name: '弹射穿心狙', color: '#38bdf8', core: '哨兵 / 狙击手 / 猎杀者 / 幽灵狙神 + 栓动狙 / 电磁狙', tiles: '弹射 / 全图', desc: '哨兵挂集火印记→狙击弱点处决必暴→触发【连锁处决】重置冷却连续点杀精英。' },
+  { id: 't_mortar', name: '铁壁迫击洗地', color: '#ef4444', core: '盾卫 / 爆破兵 / 重装队长 + 高爆迫击炮 / 追踪火箭', tiles: '铁壁 / 分裂', desc: '近战站铁壁格拦住10+怪→迫击炮【震荡聚拢】+【聚怪洗地+50%】→分裂台炸出4小弹片。' },
+  { id: 't_bullet', name: '火海弹幕风暴', color: '#fb923c', core: '突击手 / 特种兵 / 机修师 + 冲锋枪 / 轻机枪 / 加特林', tiles: '超频供电格', desc: '高射速穿过燃烧地带【穿火附魔】变火弹，每30发触发【过热齐射】扇形火浪！' },
+  { id: 't_element', name: '三重元素反应', color: '#2dd4bf', core: '雷达官 / 战斗工程师 + 火焰喷射 / 冰冻射线 / 特斯拉电弧', tiles: '弹射 / 超频', desc: '火+冰【热震】、冰+电【超导】、火+电【过载】打断精英，【元素余烬】死亡传染！' },
+  { id: 't_shield', name: '钢铁重盾反击', color: '#cd7f32', core: '盾卫 / 军械士 / 终结机甲 + 霰弹系 + 补给员 / 军需官', tiles: '铁壁 / 无敌', desc: '前排抗线触发【棘甲反震】击退破甲，后勤滚雪球养3★终结机甲双联开轰。' },
+  { id: 't_orbital', name: '雷达天基轨道', color: '#fde047', core: '雷达官 / 哨兵 / 传奇指挥官 + 卫星激光 / 轨道电磁炮', tiles: '全图雷达台', desc: '无视掩体全图点名，连续照射触发【轨道锁定】百分比真伤，联机救场神阵。' },
+  { id: 't_summon', name: '召唤小兵流', color: '#4ade80', core: '召唤羁绊(2/4/6) + 招魂步枪(杀敌招兵) + 兵营信标(主动造兵)', tiles: '超频 / 全图', desc: '4召唤小兵3合1进化2★精英；6召唤可再3合1合成3★超级指挥兵横扫全图！' },
+  { id: 't_mech', name: '机甲融合流', color: '#f43f5e', core: '全员机甲(3~10人口，上限锁10)', tiles: '铁壁路径', desc: '全队均为机甲时开战合体！3~5小 / 6~9中 / 10终极巨神，继承全部武器能力，路径行走20阻挡！' },
 ];
 
 // 18 个海克斯（经济项也按减半原则调整）
@@ -232,6 +261,14 @@ const MECHANICS = [
   { id: 'm_focus_mark', cat: '角色改写', color: '#38bdf8', name: '集火印记（哨兵/雷达官 × 全队）', desc: '哨兵与雷达官命中的目标会挂上【集火印记】，队友攻击该目标伤害 +18% 并计入联动。' },
   { id: 'm_demo_splash', cat: '角色改写', color: '#eab308', name: '爆破改写（爆破兵 × 任意枪械）', desc: '爆破兵手持非迫击炮枪械时，每第 3 枪自动附加小型高爆溅射冲击波！' },
   { id: 'm_crossfire', cat: '联机协防', color: '#f472b6', name: '交叉火力（P1 × P2 协防印记）', desc: '联机模式下同一敌人同时被 P1 与 P2 命中时触发【协防!】：叠加 25% 易伤并引爆双人脉冲。' },
+  { id: 'm_chain_exec', cat: '流派机制', color: '#38bdf8', name: '连锁处决（弹射狙）', desc: '弱点处决击杀敌人后，立刻重置下次射击冷却并小幅增加射程。' },
+  { id: 'm_pull_blast', cat: '流派机制', color: '#ef4444', name: '震荡聚拢（迫击洗地）', desc: '迫击炮爆炸会把周围未被阻挡的小怪向弹着点中心吸附。' },
+  { id: 'm_overheat', cat: '流派机制', color: '#fb923c', name: '过热齐射（弹幕风暴）', desc: '机枪/冲锋枪每射满 30 发，向前方喷出一道扇形火弹波。' },
+  { id: 'm_ember', cat: '流派机制', color: '#2dd4bf', name: '元素余烬（元素反应）', desc: '触发过反应的敌人死亡时，将燃烧/冰冻传染给周围 2 名敌人。' },
+  { id: 'm_thorns', cat: '流派机制', color: '#cd7f32', name: '棘甲反震（重盾反击）', desc: '重装近战每受击 5 次释放一圈震荡波击退并破甲周围敌人。' },
+  { id: 'm_orbit_lock', cat: '流派机制', color: '#fde047', name: '轨道锁定（天基轨道）', desc: '连续照射/炮击同一目标超过 3 次后，附带 5% 当前生命真实伤害。' },
+  { id: 'm_summon_evo', cat: '召唤流', color: '#4ade80', name: '小兵进化（召唤 4/6）', desc: '招魂步枪/兵营信标召唤的小兵在 4 召唤时 3合1 为 2★精英，6 召唤可再 3合1 为 3★超级兵！' },
+  { id: 'm_mech_fuse', cat: '机甲流', color: '#f43f5e', name: '机甲融合（全员机甲≥3）', desc: '人口上限锁 10。开战融合为行走机甲（20阻挡），继承所有子单位武器特性，含【无限弹射+每秒增伤1%】！' },
 ];
 
 const UNIT_MAP = Object.fromEntries(UNITS.map(u => [u.id, u]));
