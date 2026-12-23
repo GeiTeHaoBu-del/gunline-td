@@ -57,9 +57,41 @@ let PATH_SET = new Set(PATH_CELLS.map(([c, r]) => `${c},${r}`));
 let WAYPOINTS_LIST = [SOLO_PATH.map(([c, r]) => ({ x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 }))];
 let WAYPOINTS = WAYPOINTS_LIST[0];
 
+// 特殊战术地块定义
+const TILE_TYPES = {
+  range:  { name: '全图雷达台', short: '全图', color: '#38bdf8', desc: '站立角色获得全图射程' },
+  bounce: { name: '弹射棱镜台', short: '弹射', color: '#c084fc', desc: '平A在敌人之间额外弹射2次' },
+  invuln: { name: '能量护盾台', short: '无敌', color: '#fbbf24', desc: '站立角色免疫所有伤害' },
+  haste:  { name: '超频供电格', short: '超频', color: '#4ade80', desc: '站立角色攻速+35%' },
+};
+const SOLO_SPECIALS = {
+  '3,2': 'range',
+  '8,3': 'bounce',
+  '12,3': 'haste',
+  '16,3': 'invuln',
+};
+const COOP_SPECIALS = {
+  '4,3': 'bounce',
+  '7,3': 'range',
+  '13,3': 'haste',
+  '4,10': 'bounce',
+  '7,10': 'range',
+  '13,10': 'haste',
+  '15,6': 'invuln',
+  '18,4': 'range',
+};
+// 地图障碍物（禁止放置、阻挡直线视野；迫击炮/卫星激光可越过）
+const SOLO_OBSTACLES = new Set(['5,4', '9,2', '13,4', '17,2']);
+const COOP_OBSTACLES = new Set(['2,3', '5,3', '11,3', '14,3', '2,10', '5,10', '11,10', '14,10', '17,3', '17,10']);
+
+let SPECIAL_TILES = SOLO_SPECIALS;
+let OBSTACLES = SOLO_OBSTACLES;
+
 function setMapMode(isDual) {
   ROWS = isDual ? 14 : 7;
   ACTIVE_PATHS = isDual ? COOP_PATHS : [SOLO_PATH];
+  SPECIAL_TILES = isDual ? COOP_SPECIALS : SOLO_SPECIALS;
+  OBSTACLES = isDual ? COOP_OBSTACLES : SOLO_OBSTACLES;
   const merged = [];
   const seen = new Set();
   for (const p of ACTIVE_PATHS) {
@@ -74,6 +106,18 @@ function setMapMode(isDual) {
   WAYPOINTS = WAYPOINTS_LIST[0];
   canvas.width = COLS * TILE;
   canvas.height = ROWS * TILE;
+}
+
+// 直线视野检测（障碍物阻挡直线射击，抛物线迫击炮/天基激光无视障碍）
+function hasLineOfSight(x1, y1, x2, y2) {
+  const steps = Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 14);
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const c = Math.floor((x1 + (x2 - x1) * t) / TILE);
+    const r = Math.floor((y1 + (y2 - y1) * t) / TILE);
+    if (OBSTACLES.has(`${c},${r}`)) return false;
+  }
+  return true;
 }
 
 // 图片资源缓存
@@ -404,8 +448,10 @@ function calcInterest() {
 
 function canPlaceUnitOnCell(unit, c, r) {
   if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+  const k = `${c},${r}`;
+  if (OBSTACLES.has(k)) return false;            // 障碍物禁止部署
   const def = UNIT_MAP[unit.defId];
-  const isPath = PATH_SET.has(`${c},${r}`);
+  const isPath = PATH_SET.has(k);
   if (def.role === 'melee') return isPath;       // 近战必须放路径
   return !isPath;                                 // 远程/辅助必须放高台
 }
@@ -915,23 +961,34 @@ function getUnitStats(entry) {
   if (hasHex('h_goldturret')) { dmg *= 1 + Math.min(0.6, Math.floor(state.gold / 10) * 0.1); fxPart += 0.15; sources.push('黄金炮台'); }
   if (hasHex('h_sniper_bible') && w && wdef.traits.includes('狙击')) { critChance += 0.25; armorPen = 1; comboPart += 0.2; sources.push('狙击圣经'); }
 
+  // 特殊战术地块加成
+  const tileType = SPECIAL_TILES[`${entry.c},${entry.r}`];
+  let bounceCount = 0;
+  let invuln = false;
+  if (tileType === 'range') { range = Math.max(range, 25); sources.push('全图雷达台'); }
+  if (tileType === 'bounce') { bounceCount = 2; sources.push('弹射棱镜台'); }
+  if (tileType === 'invuln') { invuln = true; sources.push('能量护盾台(无敌)'); }
+  if (tileType === 'haste') { rate *= 1.35; buffPart += 0.15; sources.push('超频供电格'); }
+
   const sumP = 1 + buffPart + synPart + fxPart + comboPart;
   const shares = { base: 1 / sumP, buff: buffPart / sumP, syn: synPart / sumP, fx: fxPart / sumP, combo: comboPart / sumP };
 
   return {
     base: { dmg: baseDmg, rate: baseRate, range: baseRange, armor: baseArmor, crit: baseCrit, critMult: baseCritMult },
-    sources, shares,
+    sources, shares, tileType, bounceCount, invuln,
     dmg, rate, rangePx: range * TILE, splashPx: splash * TILE, pierce, pellets, knockback, critChance, critMult, armorPen, unitArmor, antiStealth, slowOnHit, wdef, udef,
   };
 }
 
 function findTarget(entry, stats) {
   const preferHigh = stats.wdef.traits.includes('狙击');
+  const ignoreObs = stats.wdef.type === 'mortar' || stats.wdef.type === 'laser';
   let best = null, bestScore = -1;
   for (const e of state.enemies) {
     if (e.hp <= 0 || (e.stealth && !stats.antiStealth)) continue;
     const d = Math.hypot(e.x - entry.x, e.y - entry.y);
     if (d > stats.rangePx) continue;
+    if (!ignoreObs && !hasLineOfSight(entry.x, entry.y, e.x, e.y)) continue;
     const score = preferHigh ? (e.boss ? 1e9 : e.hp) : e.wp * 1000 - d;
     if (score > bestScore) { bestScore = score; best = e; }
   }
@@ -992,6 +1049,10 @@ function onEnemyKilled(e, opts) {
 function damageUnit(entry, rawAtk) {
   const u = entry.unit;
   if (u.dead) return;
+  if (SPECIAL_TILES[`${entry.c},${entry.r}`] === 'invuln') {
+    state.floats.push({ x: entry.x, y: entry.y - 26, text: '无敌', color: '#fde047', size: 10, life: 0.45 });
+    return;
+  }
   const stats = getUnitStats(entry);
   const dmg = Math.max(1, rawAtk * (1 - stats.unitArmor));
   u.hp -= dmg;
@@ -1058,9 +1119,12 @@ function fireWeapon(entry, stats, target, dmgScale = 1) {
     return;
   }
   if (wdef.type === 'flame') {
-    for (let i = 0; i < 4; i++) {
-      const a = unit.angle + (Math.random() - 0.5) * 0.5;
-      state.particles.push({ x: mx, y: my, vx: Math.cos(a) * 190, vy: Math.sin(a) * 190, r: 5 + Math.random() * 4, color: Math.random() < 0.5 ? '#fb7185' : '#fb923c', life: 0.26 });
+    for (let i = 0; i < 8; i++) {
+      const spread = (Math.random() - 0.5) * 0.56;
+      const a = unit.angle + spread;
+      const spd = 140 + Math.random() * 140;
+      const col = i < 2 ? '#fef08a' : i < 5 ? '#fb923c' : i < 7 ? '#ef4444' : '#64748b';
+      state.particles.push({ x: mx, y: my, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd, r: i < 2 ? 4 : i < 5 ? 6 : 5, color: col, life: 0.22 + Math.random() * 0.16, flame: true });
     }
     for (const o of state.enemies) {
       if (o.hp > 0 && Math.hypot(o.x - entry.x, o.y - entry.y) <= stats.rangePx) {
@@ -1090,7 +1154,7 @@ function fireWeapon(entry, stats, target, dmgScale = 1) {
   for (let p = 0; p < stats.pellets; p++) {
     const off = stats.pellets > 1 ? (p - (stats.pellets - 1) / 2) * ((wdef.spread || 0.35) / stats.pellets) : 0;
     const a = unit.angle + off;
-    state.projectiles.push({ x: mx, y: my, vx: Math.cos(a)*wdef.speed, vy: Math.sin(a)*wdef.speed, dmg: dmgBase, splash: stats.splashPx, pierce: stats.pierce, knockback: stats.knockback, color: wdef.color, life: 1.5, hit: new Set(), weapon: w, opts: commonOpts, slowOnHit: stats.slowOnHit });
+    state.projectiles.push({ x: mx, y: my, vx: Math.cos(a)*wdef.speed, vy: Math.sin(a)*wdef.speed, dmg: dmgBase, splash: stats.splashPx, pierce: stats.pierce, bounces: stats.bounceCount || 0, knockback: stats.knockback, color: wdef.color, life: 1.5, hit: new Set(), weapon: w, opts: commonOpts, slowOnHit: stats.slowOnHit });
   }
 }
 
@@ -1315,6 +1379,14 @@ function update(dt) {
       continue;
     }
     p.x += p.vx * simDt; p.y += p.vy * simDt;
+    // 火箭尾烟像素粒
+    if (p.homing && Math.random() < 0.85) {
+      state.particles.push({ x: p.x, y: p.y, vx: (Math.random()-0.5)*16, vy: (Math.random()-0.5)*16, r: 4, color: Math.random() < 0.35 ? '#fb923c' : '#cbd5e1', life: 0.3 });
+    }
+    if (p.type === 'mortar' && Math.random() < 0.6) {
+      const arc = Math.sin(Math.min(1, p.t) * Math.PI) * 50;
+      state.particles.push({ x: p.x, y: p.y - arc, vx: (Math.random()-0.5)*14, vy: -8, r: 3, color: '#fbbf24', life: 0.25 });
+    }
     for (const e of state.enemies) {
       if (e.hp <= 0 || p.hit.has(e.uid)) continue;
       if (Math.hypot(e.x - p.x, e.y - p.y) < e.radius + 7) {
@@ -1322,6 +1394,18 @@ function update(dt) {
         if (p.knockback) applyKnockback(e, p.knockback);
         if (p.slowOnHit) { e.slow = Math.max(e.slow, p.slowOnHit); e.slowT = 1.2; }
         dealDamage(e, p.dmg, p.opts || {});
+        // 弹射棱镜台弹射
+        if ((p.bounces || 0) > 0) {
+          const next = state.enemies.find(o => o.hp > 0 && !p.hit.has(o.uid) && Math.hypot(o.x - e.x, o.y - e.y) < 160);
+          if (next) {
+            const ang = Math.atan2(next.y - p.y, next.x - p.x);
+            const spd = Math.hypot(p.vx, p.vy) || 560;
+            p.vx = Math.cos(ang) * spd; p.vy = Math.sin(ang) * spd;
+            p.bounces--;
+            state.beams.push({ x1: e.x, y1: e.y, x2: next.x, y2: next.y, color: '#c084fc', width: 2, life: 0.14 });
+            break;
+          }
+        }
         if ((p.pierce || 0) <= 0) { p.life = 0; break; }
         p.pierce--;
       }
@@ -1389,6 +1473,32 @@ function draw() {
       if (isPath) {
         ctx.fillStyle = 'rgba(246,196,54,0.05)';
         ctx.fillRect(x + 6, y + 6, TILE - 12, TILE - 12);
+      }
+      // 障碍物掩体（像素岩堡，阻挡放置与直线视野）
+      const k = `${c},${r}`;
+      if (OBSTACLES.has(k)) {
+        ctx.fillStyle = '#252c36'; ctx.fillRect(x + 4, y + 4, TILE - 8, TILE - 8);
+        ctx.fillStyle = '#3b4554'; ctx.fillRect(x + 6, y + 6, TILE - 12, TILE - 18);
+        ctx.fillStyle = '#536275'; ctx.fillRect(x + 8, y + 8, TILE - 16, 6);
+        ctx.strokeStyle = '#090c12'; ctx.lineWidth = 2; ctx.strokeRect(x + 4, y + 4, TILE - 8, TILE - 8);
+        ctx.fillStyle = '#f6c436'; ctx.font = 'bold 9px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('掩体', x + TILE / 2, y + TILE - 10);
+      }
+      // 特殊战术地块
+      const sp = SPECIAL_TILES[k];
+      if (sp) {
+        const td = TILE_TYPES[sp];
+        ctx.save();
+        ctx.strokeStyle = td.color;
+        ctx.lineWidth = 2;
+        ctx.fillStyle = 'rgba(255,255,255,0.04)';
+        ctx.fillRect(x + 3, y + 3, TILE - 6, TILE - 6);
+        ctx.strokeRect(x + 3, y + 3, TILE - 6, TILE - 6);
+        ctx.fillStyle = td.color;
+        ctx.font = 'bold 10px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(td.short, x + TILE / 2, y + 14);
+        ctx.restore();
       }
     }
   }
@@ -1595,16 +1705,51 @@ function draw() {
     } else { ctx.moveTo(b.x1, b.y1); ctx.lineTo(b.x2, b.y2); }
     ctx.stroke(); ctx.restore();
   }
+  // 精细化像素投射物特效
   for (const p of state.projectiles) {
     if (p.type === 'mortar') {
-      const arc = Math.sin(Math.min(1, p.t) * Math.PI) * 50;
-      ctx.strokeStyle = 'rgba(239,68,68,0.5)'; ctx.strokeRect(p.tx - 8, p.ty - 8, 16, 16);
-      ctx.fillStyle = '#ef4444'; ctx.fillRect(p.x - 4, p.y - arc - 4, 8, 8);
+      const arc = Math.sin(Math.min(1, p.t) * Math.PI) * 55;
+      // 地面十字瞄准落点框
+      ctx.strokeStyle = 'rgba(239,68,68,0.7)'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(p.tx - 10, p.ty - 10, 20, 20);
+      ctx.beginPath(); ctx.moveTo(p.tx - 14, p.ty); ctx.lineTo(p.tx + 14, p.ty); ctx.moveTo(p.tx, p.ty - 14); ctx.lineTo(p.tx, p.ty + 14); ctx.stroke();
+      // 像素重型黑铁炮弹 + 尾火芯
+      const mx = Math.round(p.x), my = Math.round(p.y - arc);
+      ctx.fillStyle = '#090c12'; ctx.fillRect(mx - 6, my - 6, 12, 12);
+      ctx.fillStyle = '#ef4444'; ctx.fillRect(mx - 4, my - 4, 8, 8);
+      ctx.fillStyle = '#fde047'; ctx.fillRect(mx - 2, my - 2, 4, 4);
+    } else if (p.homing) {
+      // 像素追踪导弹：白弹身 + 红弹头 + 尾翼 + 闪烁橙黄喷焰
+      const ang = Math.atan2(p.vy || 0, p.vx || 1);
+      ctx.save();
+      ctx.translate(Math.round(p.x), Math.round(p.y));
+      ctx.rotate(ang);
+      ctx.fillStyle = '#090c12'; ctx.fillRect(-10, -5, 20, 10);
+      ctx.fillStyle = '#e2e8f0'; ctx.fillRect(-7, -3, 11, 6);
+      ctx.fillStyle = '#ef4444'; ctx.fillRect(4, -3, 5, 6);
+      ctx.fillStyle = '#fef08a'; ctx.fillRect(8, -1, 2, 2);
+      ctx.fillStyle = '#94a3b8'; ctx.fillRect(-9, -6, 4, 3); ctx.fillRect(-9, 3, 4, 3);
+      ctx.fillStyle = Math.random() < 0.5 ? '#fde047' : '#fb923c';
+      ctx.fillRect(-13 - (Math.random() < 0.5 ? 3 : 0), -2, 4, 4);
+      ctx.restore();
     } else if (p.type === 'orb') {
-      ctx.fillStyle = '#c084fc'; ctx.fillRect(p.x - 7, p.y - 7, 14, 14);
-      ctx.fillStyle = '#f5d0fe'; ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+      const pulse = 1 + Math.sin(now / 60) * 0.16;
+      const r = Math.round(9 * pulse);
+      ctx.fillStyle = 'rgba(192,132,252,0.32)'; ctx.fillRect(p.x - r - 4, p.y - r - 4, (r + 4) * 2, (r + 4) * 2);
+      ctx.fillStyle = '#a855f7'; ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
+      ctx.fillStyle = '#f5d0fe'; ctx.fillRect(p.x - 4, p.y - 4, 8, 8);
+      ctx.fillStyle = '#fff'; ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
     } else {
-      ctx.fillStyle = p.color || '#fbbf24'; ctx.fillRect(p.x - 3, p.y - 2, 7, 4);
+      // 方向化像素尖头弹壳 + 亮芯拖拽光痕
+      const ang = Math.atan2(p.vy || 0, p.vx || 1);
+      ctx.save();
+      ctx.translate(Math.round(p.x), Math.round(p.y));
+      ctx.rotate(ang);
+      ctx.fillStyle = p.color || '#fbbf24';
+      ctx.fillRect(-10, -2, 12, 4);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(-2, -1, 5, 2);
+      ctx.restore();
     }
   }
   for (const pt of state.particles) {
@@ -1674,6 +1819,7 @@ function finishDropOnCell(drag, cell) {
   if (drag.kind === 'unitBench') {
     const u = state.unitBench.find(x => x.uid === drag.uid);
     if (!u || targetUnit || (isCoop() && coop.remoteBoard[key])) return false;
+    if (OBSTACLES.has(key)) { showToast('此处为障碍物掩体，无法部署！'); return false; }
     if (!canPlaceUnitOnCell(u, cell.c, cell.r)) {
       showToast(UNIT_MAP[u.defId].role === 'melee' ? '近战角色必须放在路径格！' : '远程/辅助角色必须放在高台格！');
       return false;
@@ -2071,8 +2217,11 @@ function renderInspector() {
     if (isBoard) {
       const [c, r] = state.selected.key.split(',').map(Number);
       const st = getUnitStats({ c, r, x: c*TILE+TILE/2, y: r*TILE+TILE/2, unit });
+      const sp = SPECIAL_TILES[`${c},${r}`];
+      const spBadge = sp ? `<div class="insp-stat"><span>特殊地块</span><b style="color:${TILE_TYPES[sp].color}">${TILE_TYPES[sp].name}</b></div>` : '';
       armorHtml = fmtDiff(st.base.armor, st.unitArmor, true);
       extraStats = `
+        ${spBadge}
         <div class="insp-stat"><span>伤害</span><span>${fmtDiff(st.base.dmg, st.dmg)}</span></div>
         <div class="insp-stat"><span>攻速</span><span>${fmtDiff(st.base.rate, st.rate, false, 2)}/s</span></div>
         <div class="insp-stat"><span>射程</span><span>${fmtDiff(st.base.range, st.rangePx/TILE, false, 1)}格</span></div>

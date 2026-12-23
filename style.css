@@ -351,20 +351,20 @@ html, body {
   position: absolute; top: 0; left: 0; right: 0;
   display: flex; justify-content: space-between; align-items: center;
   padding: 2px 5px;
-  background: linear-gradient(180deg, rgba(8,11,16,0.92), rgba(8,11,16,0.25));
+  background: linear-gradient(180deg, rgba(8,11,16,0.48), rgba(8,11,16,0.0));
   pointer-events: none;
 }
 .shop-type { font-size: 9px; padding: 1px 4px; font-weight: 900; border: 1px solid #000; }
-.shop-type.unit { background: #0c4a6e; color: #bae6fd; }
-.shop-type.weapon { background: #713f12; color: #fef08a; }
+.shop-type.unit { background: rgba(12,74,110,0.88); color: #bae6fd; }
+.shop-type.weapon { background: rgba(113,63,18,0.88); color: #fef08a; }
 .shop-price {
   color: #f6c436; font-weight: 900; font-size: 12px;
-  text-shadow: 1px 1px 0 #000;
+  text-shadow: 1px 1px 0 #000, 0 0 3px #000;
 }
 .shop-overlay-bot {
   position: absolute; bottom: 0; left: 0; right: 0;
-  padding: 3px 6px 4px;
-  background: linear-gradient(0deg, rgba(8,11,16,0.96) 65%, rgba(8,11,16,0.0));
+  padding: 3px 6px 3px;
+  background: linear-gradient(0deg, rgba(8,11,16,0.62) 45%, rgba(8,11,16,0.0));
   pointer-events: none;
 }
 .shop-name-lg {
