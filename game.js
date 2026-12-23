@@ -75,6 +75,110 @@ let state = null;
 let uidCounter = 1;
 const nextUid = () => uidCounter++;
 
+// 模式B 双人合作联机状态
+const coop = {
+  ws: null,
+  code: null,
+  playerId: null,   // 1(房主) | 2(协防)
+  players: [],
+  ready: { 1: false, 2: false },
+  remoteBoard: {},  // 对方棋盘单位 { "c,r": unitInst }
+  snapTimer: 0,
+};
+function isCoop() { return !!(coop.ws && coop.ws.readyState === 1 && coop.code && coop.playerId); }
+function isCoopClient() { return isCoop() && coop.playerId === 2; }
+function getAllRenderUnits() {
+  const arr = getBoardUnits().map(e => ({ ...e, owner: isCoop() ? coop.playerId : 1, isMine: true }));
+  if (isCoop()) {
+    for (const [key, unit] of Object.entries(coop.remoteBoard || {})) {
+      const [c, r] = key.split(',').map(Number);
+      arr.push({ key, c, r, x: c * TILE + TILE / 2, y: r * TILE + TILE / 2, unit, owner: coop.playerId === 1 ? 2 : 1, isMine: false });
+    }
+  }
+  return arr;
+}
+function getBattleUnits() {
+  return getAllRenderUnits().filter(b => !b.unit.dead);
+}
+function syncMyBoard() {
+  if (!isCoop()) return;
+  coop.ws.send(JSON.stringify({ type: 'board_sync', board: state.board }));
+}
+function updateCoopUI() {
+  const btn = document.getElementById('btn-coop');
+  const st = document.getElementById('coop-status');
+  const leaveBtn = document.getElementById('btn-coop-leave');
+  if (!btn || !st) return;
+  if (isCoop()) {
+    btn.textContent = `${coop.code}·P${coop.playerId}`;
+    btn.classList.add('btn-active');
+    st.textContent = `房间码：${coop.code} | 我方：P${coop.playerId}${coop.playerId === 1 ? '(房主)' : '(协防)'} | 在线：${coop.players.length}/2`;
+    leaveBtn.classList.remove('hidden');
+  } else {
+    btn.textContent = '联机';
+    btn.classList.remove('btn-active');
+    st.textContent = '当前：单人模式';
+    leaveBtn.classList.add('hidden');
+  }
+}
+function ensureCoopSocket(onOpen) {
+  if (coop.ws && coop.ws.readyState === 1) return onOpen();
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const basePath = location.pathname.startsWith('/gunline') ? '/gunline/ws' : '/ws';
+  const ws = new WebSocket(`${proto}//${location.host}${basePath}`);
+  coop.ws = ws;
+  ws.onopen = () => onOpen();
+  ws.onerror = () => showToast('联机服务器连接失败');
+  ws.onclose = () => {
+    coop.code = null; coop.playerId = null; coop.players = []; coop.remoteBoard = {};
+    updateCoopUI(); renderAll();
+  };
+  ws.onmessage = (ev) => {
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type === 'error') { showToast(msg.message); return; }
+    if (msg.type === 'joined') {
+      coop.code = msg.code; coop.playerId = msg.playerId;
+      showToast(`已进入房间 ${coop.code} (P${coop.playerId})`);
+      updateCoopUI(); syncMyBoard(); renderAll();
+    } else if (msg.type === 'room_state') {
+      coop.players = msg.players || [];
+      coop.ready = msg.ready || { 1: false, 2: false };
+      const other = coop.playerId === 1 ? 2 : 1;
+      coop.remoteBoard = (msg.boards && msg.boards[other]) ? msg.boards[other] : {};
+      updateCoopUI(); renderAll();
+    } else if (msg.type === 'board_sync') {
+      if (msg.playerId !== coop.playerId) { coop.remoteBoard = msg.board || {}; }
+    } else if (msg.type === 'ready_state') {
+      coop.ready = msg.ready || { 1: false, 2: false };
+      renderTopbar();
+    } else if (msg.type === 'start_wave') {
+      coop.ready = msg.ready || { 1: false, 2: false };
+      if (coop.playerId === 1) startWaveLocal();
+      else {
+        state.phase = 'battle';
+        showBanner(`波次 ${state.wave} 开始（房主同步）`);
+        renderTopbar();
+      }
+    } else if (msg.type === 'battle_snap' && isCoopClient()) {
+      const s = msg.snap;
+      state.wave = s.wave; state.hp = s.hp;
+      state.enemies = s.enemies; state.projectiles = s.projectiles;
+      state.beams = s.beams; state.mines = s.mines; state.turrets = s.turrets;
+      state.floats = s.floats;
+      for (const [key, st] of Object.entries(s.units || {})) {
+        const mine = state.board[key];
+        const rem = coop.remoteBoard[key];
+        const target = mine || rem;
+        if (target) { target.hp = st.hp; target.maxHp = st.maxHp; target.dead = st.dead; target.angle = st.angle; target.hitFlash = st.hf; }
+      }
+    } else if (msg.type === 'wave_end' && isCoopClient()) {
+      state.wave = msg.wave; state.hp = msg.hp; state.waveLeaked = msg.leaked;
+      state.enemies = []; state.projectiles = []; state.beams = [];
+      finishWaveRewards(msg.cleared);
+    }
+  };
+}
+
 const canvas = document.getElementById('game-canvas');
 const ctx = canvas.getContext('2d');
 const dragGhost = document.getElementById('drag-ghost');
@@ -471,9 +575,20 @@ function buildWaveQueue(wave) {
 
 function startWave() {
   if (state.phase !== 'prep' || state.wave > state.maxWaves) return;
+  if (isCoop()) {
+    const nextReady = !coop.ready[coop.playerId];
+    coop.ws.send(JSON.stringify({ type: 'set_ready', ready: nextReady }));
+    showToast(nextReady ? '已准备，等待队友...' : '已取消准备');
+    return;
+  }
+  startWaveLocal();
+}
+
+function startWaveLocal() {
+  if (state.phase !== 'prep' || state.wave > state.maxWaves) return;
   recomputeSynergies();
   // 复活所有上阵角色并满血
-  for (const { unit } of getBoardUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
+  for (const { unit } of getAllRenderUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
   state.phase = 'battle';
   state.spawnQueue = buildWaveQueue(state.wave);
   state.spawnTimer = 0.2;
@@ -507,11 +622,20 @@ function startWave() {
 }
 
 function finishWave() {
+  const cleared = state.wave;
+  state.wave += 1;
+  if (isCoop() && coop.playerId === 1) {
+    coop.ws.send(JSON.stringify({ type: 'wave_end', wave: state.wave, hp: state.hp, leaked: state.waveLeaked, cleared }));
+  }
+  finishWaveRewards(cleared);
+}
+
+function finishWaveRewards(cleared) {
   state.phase = 'prep';
   // 全员满血复活
-  for (const { unit } of getBoardUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
+  for (const { unit } of getAllRenderUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
 
-  const baseGold = Math.max(2, Math.floor((5 + Math.floor(state.wave / 3)) * 0.5)); // 减半
+  const baseGold = Math.max(2, Math.floor((5 + Math.floor(cleared / 3)) * 0.5)); // 减半
   const interest = calcInterest();
   const flawless = state.waveLeaked === 0 ? 1 : 0;
   const logiTier = state.syn.unitActive['后勤'] || 0;
@@ -525,8 +649,6 @@ function finishWave() {
   const total = baseGold + interest + flawless + logiGold + extra;
   state.gold += total;
 
-  const cleared = state.wave;
-  state.wave += 1;
   if (cleared >= state.maxWaves) {
     state.ended = true; state.phase = 'end';
     document.getElementById('end-title').textContent = '防线全胜 · 恭喜通关！';
@@ -825,6 +947,7 @@ function update(dt) {
     return;
   }
   if (state.phase !== 'battle') return;
+  if (isCoopClient()) return; // 联机P2仅渲染房主权威快照
 
   const simDt = dt * state.speed;
   state.waveTime += simDt;
@@ -838,7 +961,7 @@ function update(dt) {
     }
   }
 
-  const boardUnits = getBoardUnits().filter(b => !b.unit.dead);
+  const boardUnits = getBattleUnits();
 
   // 计算近战阻挡分配
   const blockCounts = {};
@@ -1046,7 +1169,29 @@ function update(dt) {
   for (const f of state.floats) { f.y -= 24 * simDt; f.life -= simDt; }
   state.floats = state.floats.filter(f => f.life > 0);
 
-  if (!state.spawnQueue.length && !state.enemies.length) finishWave();
+  if (!state.spawnQueue.length && !state.enemies.length) { finishWave(); return; }
+
+  // 房主每 ~0.07s 广播一次权威快照给 P2
+  if (isCoop() && coop.playerId === 1) {
+    coop.snapTimer += dt;
+    if (coop.snapTimer >= 0.07) {
+      coop.snapTimer = 0;
+      const unitsSnap = {};
+      for (const b of getAllRenderUnits()) {
+        unitsSnap[b.key] = { hp: b.unit.hp, maxHp: b.unit.maxHp, dead: b.unit.dead, angle: b.unit.angle, hf: b.unit.hitFlash };
+      }
+      coop.ws.send(JSON.stringify({
+        type: 'battle_snap',
+        snap: {
+          wave: state.wave, hp: state.hp,
+          enemies: state.enemies.map(e => ({ uid: e.uid, kind: e.kind, boss: e.boss, bossWave: e.bossWave, x: Math.round(e.x), y: Math.round(e.y), hp: e.hp, maxHp: e.maxHp, radius: e.radius, color: e.color, stealth: e.stealth, heavy: e.heavy, burnT: e.burnT, stunT: e.stunT })),
+          projectiles: state.projectiles.map(p => ({ x: Math.round(p.x), y: Math.round(p.y), type: p.type, color: p.color, t: p.t, tx: p.tx, ty: p.ty })),
+          beams: state.beams, mines: state.mines, turrets: state.turrets, floats: state.floats,
+          units: unitsSnap,
+        },
+      }));
+    }
+  }
 }
 
 function spawnBurst(x, y, n, color) {
@@ -1158,9 +1303,9 @@ function draw() {
     ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.strokeRect(tur.x - 8, tur.y - 8, 16, 16);
   }
 
-  // 棋盘角色（方形满幅像素头像 + 等级光效 + 血条 + 阻挡角标 + 武器角标）
-  for (const entry of getBoardUnits()) {
-    const { x, y, key, unit } = entry;
+  // 棋盘角色（方形满幅像素头像 + 等级光效 + 血条 + 阻挡角标 + 武器角标 + P1/P2徽章）
+  for (const entry of getAllRenderUnits()) {
+    const { x, y, key, unit, owner, isMine } = entry;
     const udef = UNIT_MAP[unit.defId];
     const isSel = state.selected && state.selected.kind === 'board' && state.selected.key === key;
     const half = 24;
@@ -1212,6 +1357,14 @@ function draw() {
     // 职业色角标 (左上)
     ctx.fillStyle = udef.role === 'melee' ? '#ef4444' : udef.role === 'ranged' ? '#38bdf8' : '#4ade80';
     ctx.fillRect(x - half, y - half, 9, 9);
+
+    // 联机 P1 / P2 归属角标 (右上)
+    if (isCoop()) {
+      ctx.fillStyle = owner === 1 ? '#0ea5e9' : '#ef4444';
+      ctx.fillRect(x + half - 15, y - half, 15, 10);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 8px Consolas, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`P${owner}`, x + half - 7.5, y - half + 8);
+    }
 
     // 星级
     ctx.font = 'bold 9px Consolas, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = '#f6c436';
@@ -1342,7 +1495,7 @@ function finishDropOnCell(drag, cell) {
     if (targetUnit.weapon) state.weaponBench.push(targetUnit.weapon);
     targetUnit.weapon = w;
     state.selected = { kind: 'board', key };
-    recomputeSynergies();
+    recomputeSynergies(); syncMyBoard();
     showToast(`已装备 ${WEAPON_MAP[w.defId].name}`);
     renderAll();
     return true;
@@ -1350,7 +1503,7 @@ function finishDropOnCell(drag, cell) {
 
   if (drag.kind === 'unitBench') {
     const u = state.unitBench.find(x => x.uid === drag.uid);
-    if (!u || targetUnit) return false;
+    if (!u || targetUnit || (isCoop() && coop.remoteBoard[key])) return false;
     if (!canPlaceUnitOnCell(u, cell.c, cell.r)) {
       showToast(UNIT_MAP[u.defId].role === 'melee' ? '近战角色必须放在路径格！' : '远程/辅助角色必须放在高台格！');
       return false;
@@ -1359,13 +1512,14 @@ function finishDropOnCell(drag, cell) {
     state.unitBench = state.unitBench.filter(x => x.uid !== u.uid);
     state.board[key] = u;
     state.selected = { kind: 'board', key };
-    recomputeSynergies();
+    recomputeSynergies(); syncMyBoard();
     renderAll();
     return true;
   }
 
   if (drag.kind === 'board') {
     if (drag.key === key) return false;
+    if (isCoop() && coop.remoteBoard[key]) { showToast('这是队友的格位！'); return false; }
     const fromU = state.board[drag.key];
     if (!fromU) return false;
     const [fc, fr] = drag.key.split(',').map(Number);
@@ -1381,6 +1535,7 @@ function finishDropOnCell(drag, cell) {
     if (targetUnit) state.board[drag.key] = targetUnit;
     else delete state.board[drag.key];
     state.selected = { kind: 'board', key };
+    syncMyBoard();
     renderAll();
     return true;
   }
@@ -1460,7 +1615,9 @@ function renderTopbar() {
   document.getElementById('hud-hexes').innerHTML = state.hexes.map(id => `<span class="hex-badge ${HEX_MAP[id].tier}" title="${HEX_MAP[id].desc}">${HEX_MAP[id].name}</span>`).join('');
   const bs = document.getElementById('btn-start-wave');
   bs.disabled = state.phase !== 'prep' || state.pendingHexPick;
-  bs.textContent = state.phase === 'battle' ? '战斗中' : `开波 ${state.wave}`;
+  if (state.phase === 'battle') bs.textContent = '战斗中';
+  else if (isCoop()) bs.textContent = coop.ready[coop.playerId] ? '已准备(取消)' : `准备 ${state.wave}`;
+  else bs.textContent = `开波 ${state.wave}`;
   document.getElementById('btn-speed').textContent = `${state.speed}×`;
 }
 function renderSynergies() {
@@ -1699,6 +1856,19 @@ document.getElementById('btn-refresh').onclick = () => {
 };
 document.getElementById('btn-lock').onclick = () => { state.locked = !state.locked; renderShop(); };
 document.getElementById('btn-codex').onclick = () => { renderCodex('units'); document.getElementById('codex-modal').classList.remove('hidden'); };
+document.getElementById('btn-coop').onclick = () => { updateCoopUI(); document.getElementById('coop-modal').classList.remove('hidden'); };
+document.getElementById('btn-coop-close').onclick = () => document.getElementById('coop-modal').classList.add('hidden');
+document.getElementById('btn-coop-create').onclick = () => ensureCoopSocket(() => coop.ws.send(JSON.stringify({ type: 'create_room' })));
+document.getElementById('btn-coop-join').onclick = () => {
+  const code = (document.getElementById('coop-code-input').value || '').trim().toUpperCase();
+  if (code.length < 4) return showToast('请输入4位房间码');
+  ensureCoopSocket(() => coop.ws.send(JSON.stringify({ type: 'join_room', code })));
+};
+document.getElementById('btn-coop-leave').onclick = () => {
+  if (coop.ws && coop.ws.readyState === 1) coop.ws.send(JSON.stringify({ type: 'leave_room' }));
+  coop.code = null; coop.playerId = null; coop.players = []; coop.remoteBoard = {};
+  updateCoopUI(); renderAll();
+};
 document.getElementById('btn-close-codex').onclick = () => document.getElementById('codex-modal').classList.add('hidden');
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.onclick = () => { document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); renderCodex(btn.dataset.tab); };

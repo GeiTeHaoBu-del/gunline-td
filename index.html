@@ -23,6 +23,7 @@
         <div id="hud-hexes" class="hex-strip"></div>
       </div>
       <div class="top-actions">
+        <button id="btn-coop" class="btn btn-ghost">联机</button>
         <button id="btn-codex" class="btn btn-ghost">图鉴</button>
         <button id="btn-speed" class="btn btn-ghost">1×</button>
         <label class="auto-toggle"><input type="checkbox" id="chk-auto" /> 自动</label>
@@ -131,6 +132,24 @@
       <h2 id="end-title">防线失守</h2>
       <p id="end-desc" class="muted"></p>
       <button id="btn-restart" class="btn btn-primary" style="margin-top:16px;">重新部署</button>
+    </div>
+  </div>
+
+  <!-- 双人合作联机弹窗 -->
+  <div id="coop-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>模式B · 双人合作守线</h2>
+      <p class="muted" style="margin-top:4px;">共用 20×7 战场与基地 HP，各自独立经济/商店/配枪，由房主权威同步零不同步。</p>
+      <div id="coop-status" class="insp-skill" style="margin-top:10px;">当前：单人模式</div>
+      <div class="coop-row" style="margin-top:10px;">
+        <button id="btn-coop-create" class="btn btn-primary">创建房间 (P1)</button>
+        <input id="coop-code-input" class="coop-input" maxlength="4" placeholder="输入4位房码" />
+        <button id="btn-coop-join" class="btn btn-level">加入房间 (P2)</button>
+      </div>
+      <div class="coop-row" style="margin-top:10px;justify-content:flex-end;">
+        <button id="btn-coop-leave" class="btn btn-danger hidden">退出房间</button>
+        <button id="btn-coop-close" class="btn btn-ghost">关闭</button>
+      </div>
     </div>
   </div>
 

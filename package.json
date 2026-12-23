@@ -1,0 +1,12 @@
+{
+  "name": "gunline-td",
+  "version": "2.1.0",
+  "description": "枪阵防线 - 像素战术肉鸽自走塔防（支持双人合作联机模式B）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

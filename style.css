@@ -425,3 +425,10 @@ html, body {
 .codex-thumb { width: 56px; height: 56px; object-fit: cover; image-rendering: pixelated; border: 2px solid #2c384a; flex-shrink: 0; }
 .codex-item-head { display: flex; justify-content: space-between; font-weight: 900; font-size: 12px; }
 .codex-item-desc { font-size: 10px; color: #b7c6da; line-height: 1.35; margin-top: 2px; }
+.coop-row { display: flex; gap: 8px; align-items: center; }
+.coop-input {
+  width: 118px; padding: 5px 8px; background: #0a0e14; color: #f6c436;
+  border: 2px solid #3c4d66; font-family: inherit; font-weight: 900;
+  text-transform: uppercase; letter-spacing: 2px; text-align: center;
+}
+.coop-input:focus { outline: none; border-color: #f6c436; }

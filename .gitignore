@@ -12,3 +12,4 @@ pixel_preview_80.html
 pixel_preview_real.html
 .DS_Store
 Thumbs.db
+node_modules/
