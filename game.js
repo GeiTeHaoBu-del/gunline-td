@@ -19,25 +19,35 @@ const SOLO_PATH = [
   [14,2],[14,3],[14,4],[14,5],
   [15,5],[16,5],[17,5],[18,5],[19,5],
 ];
-// 联机：20×14 双路出兵口，汇合到唯一终点 BASE (19,6)
+// 联机：20×14 高曲折双路出兵口，汇合到唯一终点 BASE (19,6)
 const COOP_PATHS = [
-  // 上路 IN-1 (0,1) -> (19,6)
+  // 上路 IN-1 (0,1) 多重折返 -> BASE (19,6)
   [
-    [0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],
-    [6,2],[6,3],[6,4],
-    [7,4],[8,4],[9,4],[10,4],
-    [10,3],[10,2],[11,2],[12,2],[13,2],[14,2],
-    [14,3],[14,4],[14,5],[14,6],
-    [15,6],[16,6],[17,6],[18,6],[19,6],
+    [0,1],[1,1],[2,1],[3,1],
+    [3,2],[3,3],[3,4],[3,5],
+    [4,5],[5,5],[6,5],
+    [6,4],[6,3],[6,2],[6,1],
+    [7,1],[8,1],[9,1],
+    [9,2],[9,3],[9,4],[9,5],
+    [10,5],[11,5],[12,5],
+    [12,4],[12,3],[12,2],[12,1],
+    [13,1],[14,1],[15,1],[16,1],
+    [16,2],[16,3],[16,4],[16,5],[16,6],
+    [17,6],[18,6],[19,6],
   ],
-  // 下路 IN-2 (0,12) -> (19,6)
+  // 下路 IN-2 (0,12) 对称多重折返 -> BASE (19,6)
   [
-    [0,12],[1,12],[2,12],[3,12],[4,12],[5,12],[6,12],
-    [6,11],[6,10],[6,9],
-    [7,9],[8,9],[9,9],[10,9],
-    [10,10],[10,11],[11,11],[12,11],[13,11],[14,11],
-    [14,10],[14,9],[14,8],[14,7],[14,6],
-    [15,6],[16,6],[17,6],[18,6],[19,6],
+    [0,12],[1,12],[2,12],[3,12],
+    [3,11],[3,10],[3,9],[3,8],
+    [4,8],[5,8],[6,8],
+    [6,9],[6,10],[6,11],[6,12],
+    [7,12],[8,12],[9,12],
+    [9,11],[9,10],[9,9],[9,8],
+    [10,8],[11,8],[12,8],
+    [12,9],[12,10],[12,11],[12,12],
+    [13,12],[14,12],[15,12],[16,12],
+    [16,11],[16,10],[16,9],[16,8],[16,7],[16,6],
+    [17,6],[18,6],[19,6],
   ],
 ];
 
@@ -184,12 +194,13 @@ function ensureCoopSocket(onOpen) {
     if (msg.type === 'joined') {
       coop.code = msg.code; coop.playerId = msg.playerId;
       setMapMode(true); // 联机模式自动切换 20×14 双出兵口地图
-      // 避免与对方初始格冲突：P2 默认把初始单位移到下路
-      if (coop.playerId === 2 && state.board['6,2']) {
-        state.board['6,11'] = state.board['6,2']; delete state.board['6,2'];
-      }
-      if (coop.playerId === 2 && state.board['5,2']) {
-        state.board['5,11'] = state.board['5,2']; delete state.board['5,2'];
+      // 避免与对方初始格冲突：P1 放上路折点，P2 放下路折点
+      if (coop.playerId === 1) {
+        if (state.board['6,2']) { state.board['3,2'] = state.board['6,2']; delete state.board['6,2']; }
+        if (state.board['5,2']) { state.board['2,2'] = state.board['5,2']; delete state.board['5,2']; }
+      } else if (coop.playerId === 2) {
+        if (state.board['6,2']) { state.board['3,11'] = state.board['6,2']; delete state.board['6,2']; }
+        if (state.board['5,2']) { state.board['2,11'] = state.board['5,2']; delete state.board['5,2']; }
       }
       showToast(`已进入房间 ${coop.code} (P${coop.playerId}) · 双路地图已开启`);
       updateCoopUI(); syncMyBoard(); renderAll();
@@ -1733,12 +1744,13 @@ canvas.addEventListener('pointerdown', (ev) => {
   spawnRing(cell.x, cell.y, 20, '#38bdf8');
   const key = `${cell.c},${cell.r}`;
   const targetUnit = state.board[key];
+  const remoteUnit = isCoop() ? coop.remoteBoard[key] : null;
 
   // 点击备选流程
   if (state.selected && state.selected.kind === 'weaponBench' && targetUnit) {
     if (finishDropOnCell(state.selected, cell)) return;
   }
-  if (state.selected && state.selected.kind === 'unitBench' && !targetUnit) {
+  if (state.selected && state.selected.kind === 'unitBench' && !targetUnit && !remoteUnit) {
     if (finishDropOnCell(state.selected, cell)) return;
   }
   if (targetUnit) {
@@ -1746,6 +1758,9 @@ canvas.addEventListener('pointerdown', (ev) => {
     if (state.phase !== 'battle') {
       beginDrag({ kind: 'board', key, uid: targetUnit.uid, imgSrc: unitImgSrc(targetUnit.defId) }, ev);
     }
+    renderAll();
+  } else if (remoteUnit) {
+    state.selected = { kind: 'remoteBoard', key };
     renderAll();
   } else {
     state.selected = null;
@@ -1890,6 +1905,14 @@ function renderShop() {
         <div class="shop-stat-lg">${statLine}</div>
       </div>`;
     card.onclick = () => buyShopSlot(idx);
+    card.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      hoverSynergy = null;
+      state.selected = slot.kind === 'unit'
+        ? { kind: 'previewUnit', defId: def.id }
+        : { kind: 'previewWeapon', defId: def.id };
+      renderInspector();
+    });
     box.appendChild(card);
   });
 }
@@ -1910,23 +1933,130 @@ function renderInspector() {
         <div class="insp-stat"><span>当前数量 / 档位</span><b>${cnt}（${def.thresholds.map(t => t === act ? `[${t}]` : t).join('/')}）</b></div>
         <div class="insp-stat"><span>计数规则</span><b>${isUnit ? '同名不重复' : '允许同名叠加'}</b></div>
         <div class="insp-skill">${def.desc}</div>
-        <div style="font-size:10px;color:#8b9bb2;margin-top:2px">包含成员 (${members.length})：</div>
+        <div style="font-size:10px;color:#8b9bb2;margin-top:2px">包含成员 (${members.length}) · 点击查看：</div>
         <div class="syn-member-grid">${members.map(m => `
-          <div class="syn-member tier-${m.cost}" title="${m.name} (${m.cost}费)">
+          <div class="syn-member tier-${m.cost}" data-m-kind="${isUnit ? 'unit' : 'weapon'}" data-m-id="${m.id}" title="${m.name} (${m.cost}费)">
             <img src="${isUnit ? unitImgSrc(m.id) : weaponImgSrc(m.id)}" alt="" />
             <span>${m.name}</span>
           </div>`).join('')}
         </div>`;
+      el.querySelectorAll('.syn-member').forEach(node => {
+        node.onclick = () => {
+          hoverSynergy = null;
+          state.selected = node.dataset.mKind === 'unit'
+            ? { kind: 'previewUnit', defId: node.dataset.mId }
+            : { kind: 'previewWeapon', defId: node.dataset.mId };
+          renderSynergies();
+          renderInspector();
+        };
+      });
       return;
     }
   }
-  if (!state.selected) { el.className = 'inspector-empty'; el.textContent = '悬停或点击左侧羁绊、角色或武器查看详情'; return; }
+  if (state.selected && state.selected.kind === 'stats') {
+    const tab = state.selected.tab || 'units';
+    const coopHtml = isCoop() ? (() => {
+      const t1 = state.stats.teams[1] || { dmg: 0, heal: 0 };
+      const t2 = state.stats.teams[2] || { dmg: 0, heal: 0 };
+      return `<div class="coop-summary" style="grid-template-columns:1fr;gap:4px;margin-bottom:4px">
+        <div class="coop-team-box p1"><b>P1 房主</b><span>伤 ${Math.round(t1.dmg).toLocaleString()} · 疗 ${Math.round(t1.heal)}</span></div>
+        <div class="coop-team-box p2"><b>P2 协防</b><span>伤 ${Math.round(t2.dmg).toLocaleString()} · 疗 ${Math.round(t2.heal)}</span></div>
+      </div>`;
+    })() : '';
+    const makeBar = (r, maxV) => {
+      const tot = Math.max(1, r.total);
+      const w = Math.min(100, (r.total / Math.max(1, maxV)) * 100);
+      return `<div class="stat-bar-track"><div style="display:flex;width:${w}%;height:100%">
+        <div class="stat-seg base" style="width:${(r.base/tot)*100}%"></div>
+        <div class="stat-seg buff" style="width:${(r.buff/tot)*100}%"></div>
+        <div class="stat-seg syn" style="width:${(r.syn/tot)*100}%"></div>
+        <div class="stat-seg fx" style="width:${(r.fx/tot)*100}%"></div>
+        <div class="stat-seg combo" style="width:${(r.combo/tot)*100}%"></div>
+      </div></div>`;
+    };
+    let rowsHtml = '';
+    if (tab === 'units') {
+      const list = Object.values(state.stats.units).filter(r => r.total > 0).sort((a, b) => b.total - a.total);
+      const mx = list.length ? list[0].total : 1;
+      rowsHtml = list.length ? list.map(r => `<div class="stat-row">
+        <div class="stat-row-head"><span>${r.name}</span><span style="color:#f6c436">${Math.round(r.total).toLocaleString()}</span></div>
+        ${makeBar(r, mx)}
+        <div class="stat-breakdown"><span>本${Math.round(r.base)}</span><span>友${Math.round(r.buff)}</span><span>羁${Math.round(r.syn)}</span><span>特${Math.round(r.fx)}</span><span>联${Math.round(r.combo)}</span></div>
+      </div>`).join('') : '<div class="muted">暂无棋子伤害数据</div>';
+    } else if (tab === 'weapons') {
+      const list = Object.values(state.stats.weapons).filter(r => r.total > 0).sort((a, b) => b.total - a.total);
+      const mx = list.length ? list[0].total : 1;
+      rowsHtml = list.length ? list.map(r => `<div class="stat-row">
+        <div class="stat-row-head"><span>${r.name}</span><span style="color:#f6c436">${Math.round(r.total).toLocaleString()}</span></div>
+        ${makeBar(r, mx)}
+        <div class="stat-breakdown"><span>本${Math.round(r.base)}</span><span>友${Math.round(r.buff)}</span><span>羁${Math.round(r.syn)}</span><span>特${Math.round(r.fx)}</span><span>联${Math.round(r.combo)}</span></div>
+      </div>`).join('') : '<div class="muted">暂无武器伤害数据</div>';
+    } else {
+      const list = Object.values(state.stats.units).filter(r => r.heal > 0 || r.gold > 0).sort((a, b) => (b.heal + b.gold * 100) - (a.heal + a.gold * 100));
+      rowsHtml = list.length ? list.map(r => `<div class="stat-row">
+        <div class="stat-row-head"><span>${r.name}</span><span><b style="color:#4ade80">疗 ${Math.round(r.heal)}</b> · <b style="color:#f6c436">金 ${r.gold}</b></span></div>
+      </div>`).join('') : '<div class="muted">暂无治疗或产金数据</div>';
+    }
+    el.className = 'insp-card';
+    el.innerHTML = `
+      <div class="insp-name" style="color:#f6c436">实时作战战报</div>
+      ${coopHtml}
+      <div class="insp-stats-tabs">
+        <button data-itab="units" class="${tab === 'units' ? 'active' : ''}">棋子伤害</button>
+        <button data-itab="weapons" class="${tab === 'weapons' ? 'active' : ''}">武器伤害</button>
+        <button data-itab="support" class="${tab === 'support' ? 'active' : ''}">疗 / 金</button>
+      </div>
+      <div class="stats-legend" style="gap:6px;margin:2px 0;font-size:9px">
+        <span><i class="lg lg-base"></i>本</span><span><i class="lg lg-buff"></i>友</span><span><i class="lg lg-syn"></i>羁</span><span><i class="lg lg-fx"></i>特</span><span><i class="lg lg-combo"></i>联</span>
+      </div>
+      <div class="stats-body" style="max-height:360px">${rowsHtml}</div>`;
+    el.querySelectorAll('[data-itab]').forEach(btn => {
+      btn.onclick = () => { state.selected.tab = btn.dataset.itab; renderInspector(); };
+    });
+    return;
+  }
+  if (state.selected && state.selected.kind === 'previewUnit') {
+    const def = UNIT_MAP[state.selected.defId];
+    if (!def) return;
+    el.className = 'insp-card';
+    el.innerHTML = `
+      <div class="insp-head">
+        <div class="insp-icon tier-${def.cost}"><img src="${unitImgSrc(def.id)}" alt="" /></div>
+        <div><div class="insp-name">${def.name}</div><div class="muted">${def.cost}费预览</div>
+        <div class="insp-role role-${def.role}">${ROLE_LABELS[def.role]}</div></div>
+      </div>
+      <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
+      <div class="insp-stat"><span>基础生命 / 护甲</span><b>${def.hp} / ${Math.round(def.armor*100)}%</b></div>
+      ${def.block ? `<div class="insp-stat"><span>阻挡数量</span><b>${def.block} 人</b></div>` : ''}
+      <div class="insp-stat"><span>攻速/伤害倍率</span><b>×${def.asMult} / ×${def.dmgMult}</b></div>
+      <div class="insp-skill">${def.skill}</div>`;
+    return;
+  }
+  if (state.selected && state.selected.kind === 'previewWeapon') {
+    const wd = WEAPON_MAP[state.selected.defId];
+    if (!wd) return;
+    el.className = 'insp-card';
+    el.innerHTML = `
+      <div class="insp-head">
+        <div class="insp-icon tier-${wd.cost}"><img src="${weaponImgSrc(wd.id)}" alt="" /></div>
+        <div><div class="insp-name">${wd.name}</div><div class="muted">${wd.cost}费武器预览</div></div>
+      </div>
+      <div class="insp-traits">${wd.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
+      <div class="wtag-row">${(wd.tags || []).map(tg => `<span class="wtag">${tg}</span>`).join('')}</div>
+      <div class="insp-stat"><span>伤害 / 射速</span><b>${wd.dmg} / ${wd.rate}</b></div>
+      <div class="insp-stat"><span>射程</span><b>${wd.range}格</b></div>
+      <div class="insp-skill">A：${wd.mods.A.name}(${wd.mods.A.desc})<br>B：${wd.mods.B.name}(${wd.mods.B.desc})<br>3★：${wd.star3Desc}</div>`;
+    return;
+  }
+  if (!state.selected) { el.className = 'inspector-empty'; el.textContent = '悬停或点击左侧羁绊、右键商店卡牌、或点击棋盘单位查看详情'; return; }
   el.className = 'insp-card';
-  if (state.selected.kind === 'board' || state.selected.kind === 'unitBench') {
-    const isBoard = state.selected.kind === 'board';
-    const unit = isBoard ? state.board[state.selected.key] : state.unitBench.find(u => u.uid === state.selected.uid);
+  if (state.selected.kind === 'board' || state.selected.kind === 'remoteBoard' || state.selected.kind === 'unitBench') {
+    const isRemote = state.selected.kind === 'remoteBoard';
+    const isBoard = state.selected.kind === 'board' || isRemote;
+    const unit = isRemote ? coop.remoteBoard[state.selected.key] : (isBoard ? state.board[state.selected.key] : state.unitBench.find(u => u.uid === state.selected.uid));
     if (!unit) { state.selected = null; el.textContent = ''; return; }
     const def = UNIT_MAP[unit.defId];
+    const ownerTag = isRemote ? `<span class="trait-chip" style="border-color:${coop.playerId===1?'#ef4444':'#0ea5e9'};color:#fff">队友 P${coop.playerId===1?2:1}</span>` : '';
     const sv = sellValue(def.cost, unit.star);
     let armorHtml = `<b>${Math.round(def.armor * 100)}%</b>`;
     let extraStats = '';
@@ -1975,7 +2105,7 @@ function renderInspector() {
     el.innerHTML = `
       <div class="insp-head">
         <div class="insp-icon tier-${def.cost}"><img src="${unitImgSrc(def.id)}" alt="" /></div>
-        <div><div class="insp-name">${def.name}</div><div class="insp-stars">${'★'.repeat(unit.star)}</div>
+        <div><div class="insp-name">${def.name} ${ownerTag}</div><div class="insp-stars">${'★'.repeat(unit.star)}</div>
         <div class="insp-role role-${def.role}">${ROLE_LABELS[def.role]}</div></div>
       </div>
       <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
@@ -1986,11 +2116,12 @@ function renderInspector() {
       ${sourcesHtml}
       <div class="insp-skill">${def.skill}</div>
       ${weaponBoxHtml}
-      <div class="insp-actions">
+      ${isRemote ? `<div class="muted" style="font-size:10px">仅可查看队友单位，无法操作</div>` : `<div class="insp-actions">
         ${isBoard && unit.weapon ? `<button class="btn" id="btn-unequip">卸枪</button>` : ''}
         ${isBoard ? `<button class="btn" id="btn-to-bench" ${state.phase === 'battle' ? 'disabled' : ''}>撤回</button>` : ''}
         <button class="btn btn-danger" id="btn-sell">卖+${sv}金</button>
-      </div>`;
+      </div>`}`;
+    if (isRemote) return;
     const bu = document.getElementById('btn-unequip');
     if (bu) bu.onclick = () => { state.weaponBench.push(unit.weapon); unit.weapon = null; recomputeSynergies(); renderAll(); };
     const bt = document.getElementById('btn-to-bench');
@@ -2029,7 +2160,8 @@ function renderCodex(tab = 'units') {
   } else if (tab === 'weapons') {
     body.innerHTML = WEAPONS.map(w => `<div class="codex-item tier-${w.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${weaponImgSrc(w.id)}" /><div><div class="codex-item-head"><span>${w.name} (${w.cost}费)</span><span class="muted">${w.traits.join('·')}</span></div><div class="wtag-row">${(w.tags || []).map(tg => `<span class="wtag">${tg}</span>`).join('')}</div><div class="codex-item-desc">A:${w.mods.A.name}(${w.mods.A.desc}) | B:${w.mods.B.name}(${w.mods.B.desc})<br>3★：${w.star3Desc}</div></div></div></div>`).join('');
   } else if (tab === 'hexes') {
-    body.innerHTML = HEXES.map(h => `<div class="codex-item"><div class="codex-item-head"><span>${h.name}</span><span class="muted">${h.tier}</span></div><div class="codex-item-desc">${h.desc}</div></div>`).join('');
+    const tierName = { silver: '银色', gold: '金色', prism: '彩色' };
+    body.innerHTML = HEXES.map(h => `<div class="codex-item hex-tier-${h.tier}"><div class="codex-item-head"><span>${h.name}</span><span class="hex-pill ${h.tier}">${tierName[h.tier] || h.tier}</span></div><div class="codex-item-desc">${h.desc}</div></div>`).join('');
   } else {
     body.innerHTML = [...Object.values(UNIT_TRAITS), ...Object.values(WEAPON_TRAITS)].map(t => `<div class="codex-item"><div class="codex-item-head"><span style="color:${t.color}">${t.id}</span><span>${t.thresholds.join('/')}</span></div><div class="codex-item-desc">${t.desc}</div></div>`).join('');
   }
@@ -2103,11 +2235,12 @@ function renderStats(tab = 'units') {
   }
 }
 
-document.getElementById('btn-stats').onclick = () => { renderStats('units'); document.getElementById('stats-modal').classList.remove('hidden'); };
-document.getElementById('btn-close-stats').onclick = () => document.getElementById('stats-modal').classList.add('hidden');
-document.querySelectorAll('.stats-tab-btn').forEach(btn => {
-  btn.onclick = () => { document.querySelectorAll('.stats-tab-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); renderStats(btn.dataset.stab); };
-});
+document.getElementById('btn-stats').onclick = () => {
+  hoverSynergy = null;
+  state.selected = { kind: 'stats', tab: (state.selected && state.selected.kind === 'stats' ? state.selected.tab : 'units') };
+  renderSynergies();
+  renderInspector();
+};
 document.getElementById('btn-codex').onclick = () => { renderCodex('units'); document.getElementById('codex-modal').classList.remove('hidden'); };
 document.getElementById('btn-coop').onclick = () => { updateCoopUI(); document.getElementById('coop-modal').classList.remove('hidden'); };
 document.getElementById('btn-coop-close').onclick = () => document.getElementById('coop-modal').classList.add('hidden');
@@ -2152,7 +2285,7 @@ function loop(ts) {
   if (uiTimer >= 0.15) {
     uiTimer = 0;
     renderTopbar();
-    if (state.phase === 'battle' && state.selected && state.selected.kind === 'board') renderInspector();
+    if (state.phase === 'battle' && state.selected && (state.selected.kind === 'board' || state.selected.kind === 'remoteBoard' || state.selected.kind === 'stats')) renderInspector();
   }
   requestAnimationFrame(loop);
 }
