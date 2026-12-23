@@ -135,7 +135,22 @@ wss.on('connection', (ws) => {
     if (!curRoom || !playerId) return;
 
     if (msg.type === 'board_sync') {
-      curRoom.boards[playerId] = msg.board || {};
+      const otherId = playerId === 1 ? 2 : 1;
+      const otherBoard = curRoom.boards[otherId] || {};
+      const cleaned = {};
+      const conflicts = [];
+      for (const [k, v] of Object.entries(msg.board || {})) {
+        // 服务端权威防重叠：不能占据对方已占用的格子
+        if (otherBoard[k]) {
+          conflicts.push(k);
+        } else {
+          cleaned[k] = v;
+        }
+      }
+      curRoom.boards[playerId] = cleaned;
+      if (conflicts.length > 0) {
+        send(ws, { type: 'board_conflict', keys: conflicts, board: cleaned });
+      }
       broadcast(curRoom, { type: 'board_sync', playerId, board: curRoom.boards[playerId] }, playerId);
       return;
     }

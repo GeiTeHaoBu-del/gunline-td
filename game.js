@@ -6,11 +6,11 @@
 // - 敌人数值 ×3，经济减半，人口上限 20
 
 const COLS = 20;
-const ROWS = 7;
-const TILE = 64; // 1280x448
+let ROWS = 7;
+const TILE = 64; // 单人 1280x448, 联机 1280x896
 
-// 横向双 S 型战术长路径
-const PATH_CELLS = [
+// 单人：20×7 双 S 路径
+const SOLO_PATH = [
   [0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],
   [6,2],[6,3],[6,4],[6,5],
   [7,5],[8,5],[9,5],[10,5],
@@ -19,8 +19,52 @@ const PATH_CELLS = [
   [14,2],[14,3],[14,4],[14,5],
   [15,5],[16,5],[17,5],[18,5],[19,5],
 ];
-const PATH_SET = new Set(PATH_CELLS.map(([c, r]) => `${c},${r}`));
-const WAYPOINTS = PATH_CELLS.map(([c, r]) => ({ x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 }));
+// 联机：20×14 双路出兵口，汇合到唯一终点 BASE (19,6)
+const COOP_PATHS = [
+  // 上路 IN-1 (0,1) -> (19,6)
+  [
+    [0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],
+    [6,2],[6,3],[6,4],
+    [7,4],[8,4],[9,4],[10,4],
+    [10,3],[10,2],[11,2],[12,2],[13,2],[14,2],
+    [14,3],[14,4],[14,5],[14,6],
+    [15,6],[16,6],[17,6],[18,6],[19,6],
+  ],
+  // 下路 IN-2 (0,12) -> (19,6)
+  [
+    [0,12],[1,12],[2,12],[3,12],[4,12],[5,12],[6,12],
+    [6,11],[6,10],[6,9],
+    [7,9],[8,9],[9,9],[10,9],
+    [10,10],[10,11],[11,11],[12,11],[13,11],[14,11],
+    [14,10],[14,9],[14,8],[14,7],[14,6],
+    [15,6],[16,6],[17,6],[18,6],[19,6],
+  ],
+];
+
+let ACTIVE_PATHS = [SOLO_PATH];
+let PATH_CELLS = SOLO_PATH;
+let PATH_SET = new Set(PATH_CELLS.map(([c, r]) => `${c},${r}`));
+let WAYPOINTS_LIST = [SOLO_PATH.map(([c, r]) => ({ x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 }))];
+let WAYPOINTS = WAYPOINTS_LIST[0];
+
+function setMapMode(isDual) {
+  ROWS = isDual ? 14 : 7;
+  ACTIVE_PATHS = isDual ? COOP_PATHS : [SOLO_PATH];
+  const merged = [];
+  const seen = new Set();
+  for (const p of ACTIVE_PATHS) {
+    for (const [c, r] of p) {
+      const k = `${c},${r}`;
+      if (!seen.has(k)) { seen.add(k); merged.push([c, r]); }
+    }
+  }
+  PATH_CELLS = merged;
+  PATH_SET = seen;
+  WAYPOINTS_LIST = ACTIVE_PATHS.map(p => p.map(([c, r]) => ({ x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 })));
+  WAYPOINTS = WAYPOINTS_LIST[0];
+  canvas.width = COLS * TILE;
+  canvas.height = ROWS * TILE;
+}
 
 // 图片资源缓存
 const IMG_CACHE = {};
@@ -131,6 +175,7 @@ function ensureCoopSocket(onOpen) {
   ws.onerror = () => showToast('联机服务器连接失败');
   ws.onclose = () => {
     coop.code = null; coop.playerId = null; coop.players = []; coop.remoteBoard = {};
+    setMapMode(false);
     updateCoopUI(); renderAll();
   };
   ws.onmessage = (ev) => {
@@ -138,13 +183,39 @@ function ensureCoopSocket(onOpen) {
     if (msg.type === 'error') { showToast(msg.message); return; }
     if (msg.type === 'joined') {
       coop.code = msg.code; coop.playerId = msg.playerId;
-      showToast(`已进入房间 ${coop.code} (P${coop.playerId})`);
+      setMapMode(true); // 联机模式自动切换 20×14 双出兵口地图
+      // 避免与对方初始格冲突：P2 默认把初始单位移到下路
+      if (coop.playerId === 2 && state.board['6,2']) {
+        state.board['6,11'] = state.board['6,2']; delete state.board['6,2'];
+      }
+      if (coop.playerId === 2 && state.board['5,2']) {
+        state.board['5,11'] = state.board['5,2']; delete state.board['5,2'];
+      }
+      showToast(`已进入房间 ${coop.code} (P${coop.playerId}) · 双路地图已开启`);
       updateCoopUI(); syncMyBoard(); renderAll();
+    } else if (msg.type === 'board_conflict') {
+      // 服务端防重叠退回冲突棋子
+      for (const k of msg.keys || []) {
+        const u = state.board[k];
+        if (u) { state.unitBench.push(u); delete state.board[k]; }
+      }
+      showToast('检测到与队友重叠，冲突棋子已退回备战席');
+      recomputeSynergies(); renderAll();
     } else if (msg.type === 'room_state') {
       coop.players = msg.players || [];
       coop.ready = msg.ready || { 1: false, 2: false };
       const other = coop.playerId === 1 ? 2 : 1;
       coop.remoteBoard = (msg.boards && msg.boards[other]) ? msg.boards[other] : {};
+      // 本地二次防重叠校验（P2 自动退让）
+      if (coop.playerId === 2) {
+        let moved = false;
+        for (const k of Object.keys(state.board)) {
+          if (coop.remoteBoard[k]) {
+            state.unitBench.push(state.board[k]); delete state.board[k]; moved = true;
+          }
+        }
+        if (moved) { showToast('已自动错开与 P1 重叠的棋子'); syncMyBoard(); }
+      }
       updateCoopUI(); renderAll();
     } else if (msg.type === 'board_sync') {
       if (msg.playerId !== coop.playerId) { coop.remoteBoard = msg.board || {}; }
@@ -156,7 +227,7 @@ function ensureCoopSocket(onOpen) {
       if (coop.playerId === 1) startWaveLocal();
       else {
         state.phase = 'battle';
-        showBanner(`波次 ${state.wave} 开始（房主同步）`);
+        showBanner(`波次 ${state.wave} 开始（双路来袭）`);
         renderTopbar();
       }
     } else if (msg.type === 'battle_snap' && isCoopClient()) {
@@ -165,6 +236,7 @@ function ensureCoopSocket(onOpen) {
       state.enemies = s.enemies; state.projectiles = s.projectiles;
       state.beams = s.beams; state.mines = s.mines; state.turrets = s.turrets;
       state.floats = s.floats;
+      if (s.stats) state.stats = s.stats;
       for (const [key, st] of Object.entries(s.units || {})) {
         const mine = state.board[key];
         const rem = coop.remoteBoard[key];
@@ -226,8 +298,61 @@ function createInitialState() {
     killCounterForSupplier: 0,
     supplierGoldThisWave: 0,
     syn: { unitCounts: {}, unitActive: {}, weaponCounts: {}, weaponActive: {} },
+    stats: {
+      units: {},   // key -> { name, owner, base, buff, syn, fx, combo, heal, gold, total }
+      weapons: {}, // wId -> { name, base, buff, syn, fx, combo, total }
+      teams: { 1: { dmg: 0, heal: 0, gold: 0 }, 2: { dmg: 0, heal: 0, gold: 0 } },
+    },
     ended: false,
   };
+}
+
+function recordStatDmg(opts, totalDmg, isFx = false) {
+  if (!totalDmg || totalDmg <= 0) return;
+  const st = state.stats;
+  const owner = opts.owner || 1;
+  const udef = opts.stats ? opts.stats.udef : null;
+  const wdef = opts.weapon ? WEAPON_MAP[opts.weapon.defId] : (opts.stats ? opts.stats.wdef : null);
+  const srcKey = udef ? `${udef.id}_P${owner}` : (isFx ? `fx_P${owner}` : `team_P${owner}`);
+  const srcName = udef ? `${udef.name}${isCoop() ? `(P${owner})` : ''}` : '阵地/特效';
+
+  // 来源占比拆分
+  let pBase = 1, pBuff = 0, pSyn = 0, pFx = 0, pCombo = 0;
+  if (isFx) { pBase = 0; pFx = 1; }
+  else if (opts.stats && opts.stats.shares) {
+    const sh = opts.stats.shares;
+    pBase = sh.base; pBuff = sh.buff; pSyn = sh.syn; pFx = sh.fx; pCombo = sh.combo;
+  }
+  const b = totalDmg * pBase, bf = totalDmg * pBuff, sy = totalDmg * pSyn, fx = totalDmg * pFx, cb = totalDmg * pCombo;
+
+  const uRec = (st.units[srcKey] ||= { name: srcName, owner, base: 0, buff: 0, syn: 0, fx: 0, combo: 0, heal: 0, gold: 0, total: 0 });
+  uRec.base += b; uRec.buff += bf; uRec.syn += sy; uRec.fx += fx; uRec.combo += cb; uRec.total += totalDmg;
+
+  if (wdef && wdef.id && wdef.cost > 0) {
+    const wRec = (st.weapons[wdef.id] ||= { name: wdef.name, cost: wdef.cost, base: 0, buff: 0, syn: 0, fx: 0, combo: 0, total: 0 });
+    wRec.base += b; wRec.buff += bf; wRec.syn += sy; wRec.fx += fx; wRec.combo += cb; wRec.total += totalDmg;
+  }
+  st.teams[owner] = st.teams[owner] || { dmg: 0, heal: 0, gold: 0 };
+  st.teams[owner].dmg += totalDmg;
+}
+function recordStatHeal(unit, owner, amount) {
+  if (!amount || amount <= 0) return;
+  const udef = UNIT_MAP[unit.defId];
+  const k = `${udef.id}_P${owner}`;
+  const rec = (state.stats.units[k] ||= { name: `${udef.name}${isCoop() ? `(P${owner})` : ''}`, owner, base: 0, buff: 0, syn: 0, fx: 0, combo: 0, heal: 0, gold: 0, total: 0 });
+  rec.heal += amount;
+  state.stats.teams[owner] = state.stats.teams[owner] || { dmg: 0, heal: 0, gold: 0 };
+  state.stats.teams[owner].heal += amount;
+}
+function recordStatGold(unitId, owner, amount) {
+  if (!amount || amount <= 0) return;
+  const udef = UNIT_MAP[unitId];
+  const k = udef ? `${udef.id}_P${owner}` : `logi_P${owner}`;
+  const name = udef ? `${udef.name}${isCoop() ? `(P${owner})` : ''}` : `后勤收益${isCoop() ? `(P${owner})` : ''}`;
+  const rec = (state.stats.units[k] ||= { name, owner, base: 0, buff: 0, syn: 0, fx: 0, combo: 0, heal: 0, gold: 0, total: 0 });
+  rec.gold += amount;
+  state.stats.teams[owner] = state.stats.teams[owner] || { dmg: 0, heal: 0, gold: 0 };
+  state.stats.teams[owner].gold += amount;
 }
 
 function makeUnitInst(defId, star = 1) {
@@ -526,9 +651,11 @@ function buildWaveQueue(wave) {
   const baseAtk = 14 * Math.pow(1.14, wave - 1);
   const count = 12 + Math.floor(wave * 1.6);
 
-  const pushEnemy = (kind, delay = 0.52) => {
+  const pushEnemy = (kind, delay = 0.52, idx = 0) => {
+    const lane = WAYPOINTS_LIST.length > 1 ? (idx % WAYPOINTS_LIST.length) : 0;
+    const wpStart = WAYPOINTS_LIST[lane][0];
     let e = {
-      uid: nextUid(), kind, wp: 0, x: WAYPOINTS[0].x - 28, y: WAYPOINTS[0].y,
+      uid: nextUid(), kind, lane, wp: 0, x: wpStart.x - 28, y: wpStart.y,
       hp: baseHp, maxHp: baseHp, atk: baseAtk, atkCd: 0, atkRange: 42,
       shield: 0, armor: 0, speed: 1.0, radius: 13, color: '#cbd5e1',
       stealth: false, heavy: false, fast: false, split: false, healer: false, boss: false,
@@ -547,19 +674,21 @@ function buildWaveQueue(wave) {
   };
 
   for (let i = 0; i < count; i++) {
-    if (wave <= 2) pushEnemy('swarm', 0.58);
-    else if (wave <= 4) pushEnemy(i % 4 === 0 ? 'heavy' : 'swarm', 0.5);
-    else if (wave <= 7) pushEnemy(i % 5 === 0 ? 'stealth' : i % 4 === 1 ? 'heavy' : 'swarm', 0.46);
-    else if (wave <= 11) pushEnemy(['swarm','heavy','fast','stealth'][i % 4], 0.4);
-    else if (wave <= 17) pushEnemy(['swarm','heavy','fast','stealth','split','healer'][i % 6], 0.36);
-    else pushEnemy(['heavy','fast','stealth','split','healer','heavy'][i % 6], 0.3);
+    if (wave <= 2) pushEnemy('swarm', 0.58, i);
+    else if (wave <= 4) pushEnemy(i % 4 === 0 ? 'heavy' : 'swarm', 0.5, i);
+    else if (wave <= 7) pushEnemy(i % 5 === 0 ? 'stealth' : i % 4 === 1 ? 'heavy' : 'swarm', 0.46, i);
+    else if (wave <= 11) pushEnemy(['swarm','heavy','fast','stealth'][i % 4], 0.4, i);
+    else if (wave <= 17) pushEnemy(['swarm','heavy','fast','stealth','split','healer'][i % 6], 0.36, i);
+    else pushEnemy(['heavy','fast','stealth','split','healer','heavy'][i % 6], 0.3, i);
   }
 
   if (BOSSES[wave]) {
     const b = BOSSES[wave];
+    const bossLane = 0;
+    const bStart = WAYPOINTS_LIST[bossLane][0];
     q.push({
-      uid: nextUid(), kind: 'boss', name: b.name, bossWave: wave,
-      wp: 0, x: WAYPOINTS[0].x - 36, y: WAYPOINTS[0].y,
+      uid: nextUid(), kind: 'boss', name: b.name, bossWave: wave, lane: bossLane,
+      wp: 0, x: bStart.x - 36, y: bStart.y,
       hp: b.hp, maxHp: b.hp, atk: b.atk, atkCd: 0, atkRange: 64,
       shield: b.traits.includes('shield') ? Math.floor(b.hp * 0.22) : 0,
       maxShield: b.traits.includes('shield') ? Math.floor(b.hp * 0.22) : 0,
@@ -674,55 +803,68 @@ function getUnitStats(entry) {
   const uStarMult = Math.pow(1.55, unit.star - 1);
   const wStarMult = w ? Math.pow(1.5, w.star - 1) : 1;
 
-  let dmg = wdef.dmg * udef.dmgMult * uStarMult * wStarMult;
-  let rate = wdef.rate * udef.asMult;
-  let range = wdef.range * (1 + udef.rangeBonus);
+  // 基础属性（供“基础 vs 加成”实时对比）
+  const baseDmg = wdef.dmg * udef.dmgMult * uStarMult * wStarMult;
+  const baseRate = wdef.rate * udef.asMult;
+  const baseRange = wdef.range * (1 + udef.rangeBonus);
+  const baseArmor = udef.armor || 0;
+  const baseCrit = 0.05;
+  const baseCritMult = 1.65;
+
+  let dmg = baseDmg;
+  let rate = baseRate;
+  let range = baseRange;
   let splash = (wdef.splash || 0) * (1 + (udef.aoeMult || 0));
   let pierce = wdef.pierce || 0;
   let pellets = wdef.pellets || 1;
   let knockback = wdef.knockback || 0;
-  let critChance = 0.05;
-  let critMult = 1.65;
+  let critChance = baseCrit;
+  let critMult = baseCritMult;
   let armorPen = 0;
-  let unitArmor = udef.armor || 0;
+  let unitArmor = baseArmor;
   let antiStealth = !!udef.antiStealth || hasHex('h_radar');
   let slowOnHit = udef.id === 'u_shield' ? 0.25 : 0;
+  const sources = [];
+  let buffPart = 0, synPart = 0, fxPart = 0, comboPart = 0;
 
   const ut = state.syn.unitActive;
   if (ut['尖兵'] && udef.traits.includes('尖兵')) {
     const t = ut['尖兵'];
     critChance += t === 6 ? 0.5 : t === 4 ? 0.3 : 0.15;
     critMult += t === 6 ? 1.0 : t === 4 ? 0.55 : 0.25;
+    synPart += 0.25; sources.push(`尖兵(${t})`);
   }
-  if (ut['工兵']) rate *= 1 + (ut['工兵'] === 6 ? 0.35 : ut['工兵'] === 4 ? 0.2 : 0.1);
+  if (ut['工兵']) { rate *= 1 + (ut['工兵'] === 6 ? 0.35 : ut['工兵'] === 4 ? 0.2 : 0.1); synPart += 0.12; sources.push(`工兵(${ut['工兵']})`); }
   if (ut['侦察']) {
-    if (udef.traits.includes('侦察')) { range *= 1.15; antiStealth = true; }
+    if (udef.traits.includes('侦察')) { range *= 1.15; antiStealth = true; sources.push(`侦察(${ut['侦察']})`); }
     if (ut['侦察'] >= 4) antiStealth = true;
-    if (ut['侦察'] >= 6) { range *= 1.3; critChance += 0.2; }
+    if (ut['侦察'] >= 6) { range *= 1.3; critChance += 0.2; synPart += 0.15; }
   }
   if (ut['重装'] && udef.traits.includes('重装')) {
     dmg *= ut['重装'] >= 4 ? 1.45 : 1.2;
     unitArmor = Math.min(0.78, unitArmor + (ut['重装'] >= 4 ? 0.25 : 0.15));
     slowOnHit = Math.max(slowOnHit, ut['重装'] >= 4 ? 0.3 : 0.15);
+    synPart += ut['重装'] >= 4 ? 0.45 : 0.2; sources.push(`重装(${ut['重装']})`);
   }
   const cmdTier = ut['指挥'] || 0;
   if (cmdTier > 0) {
     const auraR = (cmdTier >= 6 ? 3 : 2) * TILE;
-    for (const o of getBoardUnits()) {
+    for (const o of getAllRenderUnits()) {
       if (o.unit.dead || !UNIT_MAP[o.unit.defId].traits.includes('指挥')) continue;
       const d = Math.hypot(o.x - entry.x, o.y - entry.y);
       if (d <= auraR || o.unit.defId === 'u_commander') {
         const m = d <= auraR ? 1 : 0.6;
         rate *= 1 + (cmdTier === 6 ? 0.35 : cmdTier === 4 ? 0.22 : 0.12) * m;
         dmg *= 1 + (cmdTier === 6 ? 0.28 : cmdTier === 4 ? 0.18 : 0.1) * m;
+        buffPart += 0.25 * m; sources.push(`指挥光环(${cmdTier})`);
         break;
       }
     }
   }
-  if (udef.id === 'u_tech' && w && w.star >= 2) rate *= w.star >= 3 ? 1.35 : 1.18;
-  if (udef.id === 'u_mechanic' && state.waveTime < 10) rate *= 1.25;
-  if (unit.overclockTimer > 0) { rate *= 1.45; pierce += 1; }
-  if (unit.boostTimer > 0) { rate *= 1.35; critChance += 0.2; }
+  if (udef.id === 'u_tech' && w && w.star >= 2) { rate *= w.star >= 3 ? 1.35 : 1.18; buffPart += 0.15; sources.push('改装手'); }
+  if (udef.id === 'u_mechanic' && state.waveTime < 10) { rate *= 1.25; sources.push('快速上膛'); }
+  if (unit.overclockTimer > 0) { rate *= 1.45; pierce += 1; buffPart += 0.25; sources.push('超频'); }
+  if (unit.boostTimer > 0) { rate *= 1.35; critChance += 0.2; buffPart += 0.2; sources.push('教官鼓舞'); }
 
   const wt = state.syn.weaponActive;
   if (w) {
@@ -755,14 +897,21 @@ function getUnitStats(entry) {
     if (wdef.id === 'w_railgun' && mods.includes('B')) dmg *= 1.55;
   }
 
-  if (hasHex('h_barrel')) range *= 1.18;
-  if (hasHex('h_auto')) range *= 1.5;
-  if (hasHex('h_urf')) { rate *= 1.45; range *= 1.2; }
-  if (hasHex('h_ammo') && (!w || w.star === 1)) rate *= 1.25;
-  if (hasHex('h_goldturret')) dmg *= 1 + Math.min(0.6, Math.floor(state.gold / 10) * 0.1);
-  if (hasHex('h_sniper_bible') && w && wdef.traits.includes('狙击')) { critChance += 0.25; armorPen = 1; }
+  if (hasHex('h_barrel')) { range *= 1.18; sources.push('长管改造'); }
+  if (hasHex('h_auto')) { range *= 1.5; sources.push('全自动阵线'); }
+  if (hasHex('h_urf')) { rate *= 1.45; range *= 1.2; fxPart += 0.2; sources.push('无限火力'); }
+  if (hasHex('h_ammo') && (!w || w.star === 1)) { rate *= 1.25; sources.push('应急弹药'); }
+  if (hasHex('h_goldturret')) { dmg *= 1 + Math.min(0.6, Math.floor(state.gold / 10) * 0.1); fxPart += 0.15; sources.push('黄金炮台'); }
+  if (hasHex('h_sniper_bible') && w && wdef.traits.includes('狙击')) { critChance += 0.25; armorPen = 1; comboPart += 0.2; sources.push('狙击圣经'); }
 
-  return { dmg, rate, rangePx: range * TILE, splashPx: splash * TILE, pierce, pellets, knockback, critChance, critMult, armorPen, unitArmor, antiStealth, slowOnHit, wdef, udef };
+  const sumP = 1 + buffPart + synPart + fxPart + comboPart;
+  const shares = { base: 1 / sumP, buff: buffPart / sumP, syn: synPart / sumP, fx: fxPart / sumP, combo: comboPart / sumP };
+
+  return {
+    base: { dmg: baseDmg, rate: baseRate, range: baseRange, armor: baseArmor, crit: baseCrit, critMult: baseCritMult },
+    sources, shares,
+    dmg, rate, rangePx: range * TILE, splashPx: splash * TILE, pierce, pellets, knockback, critChance, critMult, armorPen, unitArmor, antiStealth, slowOnHit, wdef, udef,
+  };
 }
 
 function findTarget(entry, stats) {
@@ -797,6 +946,7 @@ function dealDamage(enemy, rawDmg, opts = {}) {
   dmg = Math.max(1, dmg);
   if (enemy.shield > 0) { const abs = Math.min(enemy.shield, dmg); enemy.shield -= abs; dmg -= abs; }
   enemy.hp -= dmg;
+  recordStatDmg(opts, dmg, !!opts.dot || !!opts.isFx);
 
   if (state.floats.length < 70 && (!opts.dot || Math.random() < 0.35)) {
     state.floats.push({ x: enemy.x + (Math.random()-0.5)*10, y: enemy.y - enemy.radius - 3, text: Math.round(dmg) + (crit ? '!' : ''), color: opts.trueDmg ? '#fde047' : crit ? '#fbbf24' : '#e2e8f0', size: crit ? 13 : 10, life: 0.6 });
@@ -812,6 +962,7 @@ function onEnemyKilled(e, opts) {
     state.killCounterForSupplier++;
     if (state.killCounterForSupplier >= 16) {
       state.killCounterForSupplier = 0; state.supplierGoldThisWave++; state.gold += 1;
+      recordStatGold('u_supplier', isCoop() ? coop.playerId : 1, 1);
       state.floats.push({ x: e.x, y: e.y - 16, text: '+1金', color: '#fbbf24', size: 11, life: 0.8 });
     }
   }
@@ -862,7 +1013,7 @@ function fireWeapon(entry, stats, target, dmgScale = 1) {
 
   const forceCrit = (stats.udef.id === 'u_militia' && unit.shotCount % 5 === 0);
   const dmgBase = stats.dmg * dmgScale;
-  const commonOpts = { stats, weapon: w, critChance: stats.critChance, critMult: stats.critMult, armorPen: stats.armorPen, forceCrit };
+  const commonOpts = { owner: entry.owner || 1, stats, weapon: w, critChance: stats.critChance, critMult: stats.critMult, armorPen: stats.armorPen, forceCrit };
 
   const mx = entry.x + Math.cos(unit.angle) * 20, my = entry.y + Math.sin(unit.angle) * 20;
   spawnBurst(mx, my, 3, wdef.color);
@@ -1029,8 +1180,9 @@ function update(dt) {
     }
 
     const spd = e.speed * 64 * (1 - Math.min(0.65, e.slow)) * simDt;
+    const laneWps = WAYPOINTS_LIST[e.lane || 0] || WAYPOINTS_LIST[0];
     const nextIdx = e.wp + 1;
-    if (nextIdx >= WAYPOINTS.length) {
+    if (nextIdx >= laneWps.length) {
       e.hp = 0;
       state.hp = Math.max(0, state.hp - (e.boss ? 5 : 1));
       state.waveLeaked += 1;
@@ -1043,7 +1195,7 @@ function update(dt) {
       }
       continue;
     }
-    const tw = WAYPOINTS[nextIdx];
+    const tw = laneWps[nextIdx];
     const dx = tw.x - e.x, dy = tw.y - e.y, d = Math.hypot(dx, dy);
     if (d <= spd) { e.x = tw.x; e.y = tw.y; e.wp = nextIdx; }
     else { e.x += (dx / d) * spd; e.y += (dy / d) * spd; }
@@ -1078,7 +1230,9 @@ function update(dt) {
       const healAmt = 26 * Math.pow(1.4, u.star - 1);
       for (const o of boardUnits) {
         if (o.unit.hp < o.unit.maxHp && Math.hypot(o.x - entry.x, o.y - entry.y) <= healR) {
-          o.unit.hp = Math.min(o.unit.maxHp, o.unit.hp + healAmt);
+          const actual = Math.min(healAmt, o.unit.maxHp - o.unit.hp);
+          o.unit.hp += actual;
+          recordStatHeal(u, entry.owner || 1, actual);
         }
       }
       if (u.defId === 'u_radar') {
@@ -1187,7 +1341,7 @@ function update(dt) {
           enemies: state.enemies.map(e => ({ uid: e.uid, kind: e.kind, boss: e.boss, bossWave: e.bossWave, x: Math.round(e.x), y: Math.round(e.y), hp: e.hp, maxHp: e.maxHp, radius: e.radius, color: e.color, stealth: e.stealth, heavy: e.heavy, burnT: e.burnT, stunT: e.stunT })),
           projectiles: state.projectiles.map(p => ({ x: Math.round(p.x), y: Math.round(p.y), type: p.type, color: p.color, t: p.t, tx: p.tx, ty: p.ty })),
           beams: state.beams, mines: state.mines, turrets: state.turrets, floats: state.floats,
-          units: unitsSnap,
+          units: unitsSnap, stats: state.stats,
         },
       }));
     }
@@ -1228,22 +1382,27 @@ function draw() {
     }
   }
 
-  // 路径流光线
+  // 多路路径流光线 & 出兵口/唯一终点标记
   ctx.save();
   ctx.strokeStyle = 'rgba(246,196,54,0.28)';
   ctx.lineWidth = 3;
   ctx.setLineDash([8, 8]);
   ctx.lineDashOffset = -now / 40;
-  ctx.beginPath();
-  WAYPOINTS.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-  ctx.stroke();
+  for (const wps of WAYPOINTS_LIST) {
+    ctx.beginPath();
+    wps.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+  }
   ctx.restore();
 
-  // 起点终点
   ctx.font = 'bold 11px Consolas, monospace';
   ctx.textAlign = 'center';
-  ctx.fillStyle = '#3ddc84'; ctx.fillText('IN', WAYPOINTS[0].x, WAYPOINTS[0].y + 4);
-  ctx.fillStyle = '#ef4444'; ctx.fillText('BASE', WAYPOINTS[WAYPOINTS.length - 1].x, WAYPOINTS[WAYPOINTS.length - 1].y + 4);
+  WAYPOINTS_LIST.forEach((wps, idx) => {
+    ctx.fillStyle = '#3ddc84';
+    ctx.fillText(WAYPOINTS_LIST.length > 1 ? `IN-${idx + 1}` : 'IN', wps[0].x, wps[0].y + 4);
+  });
+  const basePt = WAYPOINTS_LIST[0][WAYPOINTS_LIST[0].length - 1];
+  ctx.fillStyle = '#ef4444'; ctx.fillText('BASE', basePt.x, basePt.y + 4);
 
   // 合法放置高亮（选中或拖拽角色时）
   const activeUnitPick = (dragState && dragState.kind === 'unitBench')
@@ -1518,6 +1677,7 @@ function finishDropOnCell(drag, cell) {
   }
 
   if (drag.kind === 'board') {
+    if (state.phase === 'battle') { showToast('战斗中禁止移动角色！'); return false; }
     if (drag.key === key) return false;
     if (isCoop() && coop.remoteBoard[key]) { showToast('这是队友的格位！'); return false; }
     const fromU = state.board[drag.key];
@@ -1583,7 +1743,9 @@ canvas.addEventListener('pointerdown', (ev) => {
   }
   if (targetUnit) {
     state.selected = { kind: 'board', key };
-    beginDrag({ kind: 'board', key, uid: targetUnit.uid, imgSrc: unitImgSrc(targetUnit.defId) }, ev);
+    if (state.phase !== 'battle') {
+      beginDrag({ kind: 'board', key, uid: targetUnit.uid, imgSrc: unitImgSrc(targetUnit.defId) }, ev);
+    }
     renderAll();
   } else {
     state.selected = null;
@@ -1719,12 +1881,12 @@ function renderShop() {
     card.innerHTML = `
       <img class="full-art" src="${imgSrc}" alt="" />
       <div class="shop-overlay-top">
-        <span class="shop-type ${slot.kind}">${slot.kind === 'unit' ? ROLE_LABELS[def.role] : '武器'}</span>
+        <span class="shop-type ${slot.kind}">${slot.kind === 'unit' ? ROLE_LABELS[def.role] : (def.tags ? def.tags[0] : '武器')}</span>
         <span class="shop-price">${slot.cost}金</span>
       </div>
       <div class="shop-overlay-bot">
         <div class="shop-name-lg"><span>${def.name}</span><span style="color:${COST_COLORS[def.cost]};font-size:10px">${def.cost}费</span></div>
-        <div class="shop-traits-lg">${def.traits.join(' · ')}</div>
+        <div class="shop-traits-lg">${def.traits.join(' · ')}${slot.kind === 'weapon' && def.tags ? ` | ${def.tags.slice(0,2).join('/')}` : ''}</div>
         <div class="shop-stat-lg">${statLine}</div>
       </div>`;
     card.onclick = () => buyShopSlot(idx);
@@ -1766,14 +1928,49 @@ function renderInspector() {
     if (!unit) { state.selected = null; el.textContent = ''; return; }
     const def = UNIT_MAP[unit.defId];
     const sv = sellValue(def.cost, unit.star);
-    let armorTxt = `${Math.round(def.armor * 100)}%`;
+    let armorHtml = `<b>${Math.round(def.armor * 100)}%</b>`;
     let extraStats = '';
+    let sourcesHtml = '';
+    const fmtDiff = (base, total, isPct = false, dec = 0) => {
+      const diff = total - base;
+      const fmt = v => isPct ? `${Math.round(v * 100)}%` : (dec > 0 ? v.toFixed(dec) : Math.round(v));
+      if (Math.abs(diff) < (isPct ? 0.005 : 0.05)) return `<span class="stat-base">${fmt(base)}</span>`;
+      const sign = diff > 0 ? '+' : '';
+      return `<span class="stat-base">${fmt(base)}</span> <span class="stat-bonus">${sign}${fmt(diff)}</span> = <span class="stat-total">${fmt(total)}</span>`;
+    };
     if (isBoard) {
       const [c, r] = state.selected.key.split(',').map(Number);
       const st = getUnitStats({ c, r, x: c*TILE+TILE/2, y: r*TILE+TILE/2, unit });
-      armorTxt = `${Math.round(st.unitArmor * 100)}%`;
-      extraStats = `<div class="insp-stat"><span>伤害 / 攻速</span><b>${Math.round(st.dmg)} / ${st.rate.toFixed(1)}</b></div>
-                    <div class="insp-stat"><span>射程</span><b>${(st.rangePx/TILE).toFixed(1)}格</b></div>`;
+      armorHtml = fmtDiff(st.base.armor, st.unitArmor, true);
+      extraStats = `
+        <div class="insp-stat"><span>伤害</span><span>${fmtDiff(st.base.dmg, st.dmg)}</span></div>
+        <div class="insp-stat"><span>攻速</span><span>${fmtDiff(st.base.rate, st.rate, false, 2)}/s</span></div>
+        <div class="insp-stat"><span>射程</span><span>${fmtDiff(st.base.range, st.rangePx/TILE, false, 1)}格</span></div>
+        <div class="insp-stat"><span>暴击/爆伤</span><span>${fmtDiff(st.base.crit, st.critChance, true)} / ${Math.round(st.critMult*100)}%</span></div>
+        ${st.armorPen > 0 ? `<div class="insp-stat"><span>无视护甲</span><span class="stat-bonus">+${Math.round(st.armorPen*100)}%</span></div>` : ''}
+      `;
+      if (st.sources.length) {
+        sourcesHtml = `<div class="stat-sources">加成来源：${st.sources.join(' · ')}</div>`;
+      }
+    }
+    let weaponBoxHtml = '';
+    if (unit.weapon) {
+      const wd = WEAPON_MAP[unit.weapon.defId];
+      const modTxt = unit.weapon.mods.length ? unit.weapon.mods.map(m => `[${m}] ${wd.mods[m].name}(${wd.mods[m].desc})`).join(' / ') : '未改装（2★解锁）';
+      weaponBoxHtml = `<div class="insp-weapon-box tier-${wd.cost}">
+        <div class="insp-weapon-row">
+          <img class="insp-w-thumb" src="${weaponImgSrc(wd.id)}" />
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:900;color:${COST_COLORS[wd.cost]}">${wd.name} <span class="stars-gold">${'★'.repeat(unit.weapon.star)}</span></div>
+            <div class="wtag-row">${(wd.tags || []).map(tg => `<span class="wtag">${tg}</span>`).join('')}</div>
+          </div>
+        </div>
+        <div class="insp-weapon-detail">
+          羁绊：${wd.traits.join('·')} | 基础伤 ${wd.dmg} / 速 ${wd.rate} / 距 ${wd.range}格<br>
+          改装：${modTxt}<br>
+          3★：${wd.star3Desc}
+        </div>
+      </div>`;
     }
     el.innerHTML = `
       <div class="insp-head">
@@ -1782,14 +1979,16 @@ function renderInspector() {
         <div class="insp-role role-${def.role}">${ROLE_LABELS[def.role]}</div></div>
       </div>
       <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
-      <div class="insp-stat"><span>生命 / 护甲</span><b>${Math.round(unit.hp)}/${unit.maxHp} · ${armorTxt}</b></div>
-      ${def.block ? `<div class="insp-stat"><span>阻挡数量</span><b>${def.block} 人</b></div>` : ''}
+      <div class="insp-stat"><span>生命</span><b>${Math.round(unit.hp)}/${unit.maxHp}</b></div>
+      <div class="insp-stat"><span>护甲</span><span>${armorHtml}</span></div>
+      ${def.block ? `<div class="insp-stat"><span>阻挡</span><b>${def.block} 人</b></div>` : ''}
       ${extraStats}
+      ${sourcesHtml}
       <div class="insp-skill">${def.skill}</div>
-      ${unit.weapon ? `<div class="insp-weapon-box"><div class="insp-weapon-row"><img class="insp-w-thumb" src="${weaponImgSrc(unit.weapon.defId)}" /><div><b style="color:${COST_COLORS[WEAPON_MAP[unit.weapon.defId].cost]}">${WEAPON_MAP[unit.weapon.defId].name}</b> ${'★'.repeat(unit.weapon.star)}</div></div></div>` : ''}
+      ${weaponBoxHtml}
       <div class="insp-actions">
         ${isBoard && unit.weapon ? `<button class="btn" id="btn-unequip">卸枪</button>` : ''}
-        ${isBoard ? `<button class="btn" id="btn-to-bench">撤回</button>` : ''}
+        ${isBoard ? `<button class="btn" id="btn-to-bench" ${state.phase === 'battle' ? 'disabled' : ''}>撤回</button>` : ''}
         <button class="btn btn-danger" id="btn-sell">卖+${sv}金</button>
       </div>`;
     const bu = document.getElementById('btn-unequip');
@@ -1814,6 +2013,7 @@ function renderInspector() {
         <div><div class="insp-name">${def.name}</div><div class="insp-stars">${'★'.repeat(w.star)}</div></div>
       </div>
       <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
+      <div class="wtag-row">${(def.tags || []).map(tg => `<span class="wtag">${tg}</span>`).join('')}</div>
       <div class="insp-stat"><span>伤害 / 射速</span><b>${def.dmg} / ${def.rate}</b></div>
       <div class="insp-stat"><span>射程</span><b>${def.range}格</b></div>
       <div class="insp-skill">A：${def.mods.A.name}(${def.mods.A.desc})<br>B：${def.mods.B.name}(${def.mods.B.desc})<br>3★：${def.star3Desc}</div>
@@ -1827,7 +2027,7 @@ function renderCodex(tab = 'units') {
   if (tab === 'units') {
     body.innerHTML = UNITS.map(u => `<div class="codex-item tier-${u.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${unitImgSrc(u.id)}" /><div><div class="codex-item-head"><span>${u.name} (${u.cost}费)</span><span class="insp-role role-${u.role}">${ROLE_LABELS[u.role]}</span></div><div class="codex-item-desc">HP${u.hp} 甲${Math.round(u.armor*100)}%${u.block ? ` 挡${u.block}` : ''} · ${u.traits.join('·')}<br>${u.skill}</div></div></div></div>`).join('');
   } else if (tab === 'weapons') {
-    body.innerHTML = WEAPONS.map(w => `<div class="codex-item tier-${w.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${weaponImgSrc(w.id)}" /><div><div class="codex-item-head"><span>${w.name} (${w.cost}费)</span><span class="muted">${w.traits.join('·')}</span></div><div class="codex-item-desc">A:${w.mods.A.name}(${w.mods.A.desc}) | B:${w.mods.B.name}(${w.mods.B.desc})<br>3★：${w.star3Desc}</div></div></div></div>`).join('');
+    body.innerHTML = WEAPONS.map(w => `<div class="codex-item tier-${w.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${weaponImgSrc(w.id)}" /><div><div class="codex-item-head"><span>${w.name} (${w.cost}费)</span><span class="muted">${w.traits.join('·')}</span></div><div class="wtag-row">${(w.tags || []).map(tg => `<span class="wtag">${tg}</span>`).join('')}</div><div class="codex-item-desc">A:${w.mods.A.name}(${w.mods.A.desc}) | B:${w.mods.B.name}(${w.mods.B.desc})<br>3★：${w.star3Desc}</div></div></div></div>`).join('');
   } else if (tab === 'hexes') {
     body.innerHTML = HEXES.map(h => `<div class="codex-item"><div class="codex-item-head"><span>${h.name}</span><span class="muted">${h.tier}</span></div><div class="codex-item-desc">${h.desc}</div></div>`).join('');
   } else {
@@ -1855,6 +2055,59 @@ document.getElementById('btn-refresh').onclick = () => {
   rollShop(true); renderShop(); renderTopbar();
 };
 document.getElementById('btn-lock').onclick = () => { state.locked = !state.locked; renderShop(); };
+function renderStats(tab = 'units') {
+  const coopBox = document.getElementById('stats-coop-summary');
+  if (isCoop()) {
+    const t1 = state.stats.teams[1] || { dmg: 0, heal: 0, gold: 0 };
+    const t2 = state.stats.teams[2] || { dmg: 0, heal: 0, gold: 0 };
+    coopBox.classList.remove('hidden');
+    coopBox.innerHTML = `
+      <div class="coop-team-box p1"><b>P1 房主</b><span>伤 ${Math.round(t1.dmg).toLocaleString()} · 疗 ${Math.round(t1.heal)}</span></div>
+      <div class="coop-team-box p2"><b>P2 协防</b><span>伤 ${Math.round(t2.dmg).toLocaleString()} · 疗 ${Math.round(t2.heal)}</span></div>`;
+  } else {
+    coopBox.classList.add('hidden');
+  }
+  const body = document.getElementById('stats-body');
+  const makeBar = (r, maxV) => {
+    const tot = Math.max(1, r.total);
+    const w = Math.min(100, (r.total / Math.max(1, maxV)) * 100);
+    return `<div class="stat-bar-track"><div style="display:flex;width:${w}%;height:100%">
+      <div class="stat-seg base" style="width:${(r.base/tot)*100}%"></div>
+      <div class="stat-seg buff" style="width:${(r.buff/tot)*100}%"></div>
+      <div class="stat-seg syn" style="width:${(r.syn/tot)*100}%"></div>
+      <div class="stat-seg fx" style="width:${(r.fx/tot)*100}%"></div>
+      <div class="stat-seg combo" style="width:${(r.combo/tot)*100}%"></div>
+    </div></div>`;
+  };
+  if (tab === 'units') {
+    const list = Object.values(state.stats.units).filter(r => r.total > 0).sort((a, b) => b.total - a.total);
+    const mx = list.length ? list[0].total : 1;
+    body.innerHTML = list.length ? list.map(r => `<div class="stat-row">
+      <div class="stat-row-head"><span>${r.name}</span><span style="color:#f6c436">${Math.round(r.total).toLocaleString()}</span></div>
+      ${makeBar(r, mx)}
+      <div class="stat-breakdown"><span>本身 ${Math.round(r.base)}</span><span>友军 ${Math.round(r.buff)}</span><span>羁绊 ${Math.round(r.syn)}</span><span>特效 ${Math.round(r.fx)}</span><span>联动 ${Math.round(r.combo)}</span></div>
+    </div>`).join('') : '<div class="muted">暂无伤害数据，开始波次战斗后自动记录</div>';
+  } else if (tab === 'weapons') {
+    const list = Object.values(state.stats.weapons).filter(r => r.total > 0).sort((a, b) => b.total - a.total);
+    const mx = list.length ? list[0].total : 1;
+    body.innerHTML = list.length ? list.map(r => `<div class="stat-row">
+      <div class="stat-row-head"><span>${r.name} (${r.cost}费)</span><span style="color:#f6c436">${Math.round(r.total).toLocaleString()}</span></div>
+      ${makeBar(r, mx)}
+      <div class="stat-breakdown"><span>本身 ${Math.round(r.base)}</span><span>友军 ${Math.round(r.buff)}</span><span>羁绊 ${Math.round(r.syn)}</span><span>特效 ${Math.round(r.fx)}</span><span>联动 ${Math.round(r.combo)}</span></div>
+    </div>`).join('') : '<div class="muted">暂无武器伤害数据</div>';
+  } else {
+    const list = Object.values(state.stats.units).filter(r => r.heal > 0 || r.gold > 0).sort((a, b) => (b.heal + b.gold * 100) - (a.heal + a.gold * 100));
+    body.innerHTML = list.length ? list.map(r => `<div class="stat-row">
+      <div class="stat-row-head"><span>${r.name}</span><span><b style="color:#4ade80">疗 ${Math.round(r.heal)}</b> · <b style="color:#f6c436">产金 ${r.gold}</b></span></div>
+    </div>`).join('') : '<div class="muted">暂无治疗或产金数据</div>';
+  }
+}
+
+document.getElementById('btn-stats').onclick = () => { renderStats('units'); document.getElementById('stats-modal').classList.remove('hidden'); };
+document.getElementById('btn-close-stats').onclick = () => document.getElementById('stats-modal').classList.add('hidden');
+document.querySelectorAll('.stats-tab-btn').forEach(btn => {
+  btn.onclick = () => { document.querySelectorAll('.stats-tab-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); renderStats(btn.dataset.stab); };
+});
 document.getElementById('btn-codex').onclick = () => { renderCodex('units'); document.getElementById('codex-modal').classList.remove('hidden'); };
 document.getElementById('btn-coop').onclick = () => { updateCoopUI(); document.getElementById('coop-modal').classList.remove('hidden'); };
 document.getElementById('btn-coop-close').onclick = () => document.getElementById('coop-modal').classList.add('hidden');
