@@ -220,6 +220,20 @@ const BOSSES = {
   25: { name: '终局·钢铁巨像', hp: 165000, atk: 280, armor: 0.48, speed: 0.46, radius: 29, color: '#fbbf24', reward: 25, traits: ['heavy', 'shield', 'summon', 'final'] },
 };
 
+// 机制联动图鉴
+const MECHANICS = [
+  { id: 'm_melt', cat: '元素反应', color: '#fb923c', name: '热震碎裂（燃烧 + 冰冻）', desc: '燃烧与冰冻叠加时立刻引爆范围真实伤害爆破（基础+8%最大生命），并施加破甲；计入战报【联动】。' },
+  { id: 'm_super', cat: '元素反应', color: '#67e8f9', name: '超导传导（冰冻 + 感电）', desc: '冰冻与感电叠加时向周围最多 3 名敌人传导冻结（1.2s）并释放青色电弧伤害。' },
+  { id: 'm_overload', cat: '元素反应', color: '#e879f9', name: '过载爆裂（燃烧 + 感电）', desc: '燃烧与感电叠加时原地炸出击退 + 0.9s 范围眩晕波，可打断精英怪施法！' },
+  { id: 'm_exec', cat: '元素反应', color: '#fbbf24', name: '弱点处决（破甲 + 狙击/重炮）', desc: '狙击或重炮命中带破甲/易伤的敌人时触发必暴击与金色处决爆星，放大联动伤害。' },
+  { id: 'm_flame_infuse', cat: '空间阵地', color: '#f97316', name: '穿火附魔（弹道 × 燃烧地带）', desc: '子弹穿过迫击炮燃烧地带时自动点燃为【火焰弹】，拖尾变红橙并在命中时挂上燃烧。' },
+  { id: 'm_block_aoe', cat: '空间阵地', color: '#ef4444', name: '聚怪洗地（阻挡 × 范围武器）', desc: '迫击炮、追踪火箭、等离子球命中【被近战阻挡】的敌人时伤害 +50%，并计入【联动】。' },
+  { id: 'm_relay', cat: '空间阵地', color: '#22d3ee', name: '战术中继（雷达官 × 掩体）', desc: '雷达官周围 2.5 格内的友军直线攻击无视障碍物掩体，可直接穿透火线支援。' },
+  { id: 'm_focus_mark', cat: '角色改写', color: '#38bdf8', name: '集火印记（哨兵/雷达官 × 全队）', desc: '哨兵与雷达官命中的目标会挂上【集火印记】，队友攻击该目标伤害 +18% 并计入联动。' },
+  { id: 'm_demo_splash', cat: '角色改写', color: '#eab308', name: '爆破改写（爆破兵 × 任意枪械）', desc: '爆破兵手持非迫击炮枪械时，每第 3 枪自动附加小型高爆溅射冲击波！' },
+  { id: 'm_crossfire', cat: '联机协防', color: '#f472b6', name: '交叉火力（P1 × P2 协防印记）', desc: '联机模式下同一敌人同时被 P1 与 P2 命中时触发【协防!】：叠加 25% 易伤并引爆双人脉冲。' },
+];
+
 const UNIT_MAP = Object.fromEntries(UNITS.map(u => [u.id, u]));
 const WEAPON_MAP = Object.fromEntries(WEAPONS.map(w => [w.id, w]));
 const HEX_MAP = Object.fromEntries(HEXES.map(h => [h.id, h]));
