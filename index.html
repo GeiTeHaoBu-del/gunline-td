@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>枪阵防线 v2 - 像素战术自走塔防</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- 顶部硬核军武状态栏 -->
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <h1>枪阵防线</h1>
+        <span class="brand-sub">TACTICAL-20</span>
+      </div>
+      <div class="hud-group">
+        <div class="hud-box wave-box" id="hud-wave">波次 <b>1</b>/25</div>
+        <div class="hud-box hp-box">HP <b id="hud-hp">20</b></div>
+        <div class="hud-box gold-box">金 <b id="hud-gold">10</b> <span id="hud-interest" class="muted">(+1)</span></div>
+        <div class="hud-box pop-box">兵力 <b id="hud-pop">0/4</b></div>
+        <div id="hud-hexes" class="hex-strip"></div>
+      </div>
+      <div class="top-actions">
+        <button id="btn-codex" class="btn btn-ghost">图鉴</button>
+        <button id="btn-speed" class="btn btn-ghost">1×</button>
+        <label class="auto-toggle"><input type="checkbox" id="chk-auto" /> 自动</label>
+        <button id="btn-start-wave" class="btn btn-primary">开波 1</button>
+      </div>
+    </header>
+
+    <!-- 主战区：宽幅 20x7 横向战场 -->
+    <main id="workspace">
+      <!-- 左侧双轨羁绊 -->
+      <aside id="synergy-panel" class="side-panel">
+        <div class="panel-title">角色羁绊 <span class="tag-rule">不同名</span></div>
+        <div id="unit-synergies" class="synergy-list"></div>
+        <div class="panel-title" style="margin-top:8px;">武器羁绊 <span class="tag-rule">可同名</span></div>
+        <div id="weapon-synergies" class="synergy-list"></div>
+      </aside>
+
+      <!-- 中央 20×7 超宽像素战场 -->
+      <section id="battlefield-wrap">
+        <div class="hazard-strip top"></div>
+        <div class="canvas-shell">
+          <canvas id="game-canvas" width="1280" height="448"></canvas>
+          <div id="wave-banner" class="hidden"></div>
+          <div id="toast" class="hidden"></div>
+        </div>
+        <div class="hazard-strip bot"></div>
+        <div id="hint-bar">
+          [近战] 拖到<b>路径格</b>拦截阻挡 · [远程/辅助] 拖到<b>高台格</b> · [辅助] 禁配枪 · [武器] 拖到近战/远程装备 · 棋盘支持直接拖动交换
+        </div>
+      </section>
+
+      <!-- 右侧单位详情 -->
+      <aside id="inspector-panel" class="side-panel">
+        <div class="panel-title">战术检视</div>
+        <div id="inspector-body" class="inspector-empty">
+          悬停或点击角色/武器查看血量、护甲、阻挡与改装详情
+        </div>
+        <div class="panel-title" style="margin-top:8px;">敌情预警</div>
+        <div id="next-wave-info" class="wave-info"></div>
+      </aside>
+    </main>
+
+    <!-- 底部军械库与商店 -->
+    <footer id="bottom-deck">
+      <div class="benches-row">
+        <div class="bench-box">
+          <div class="bench-label">备战席 (<span id="unit-bench-count">0</span>/10)</div>
+          <div id="unit-bench" class="card-row"></div>
+        </div>
+        <div class="bench-box">
+          <div class="bench-label">军械库 (<span id="weapon-bench-count">0</span>/12)</div>
+          <div id="weapon-bench" class="card-row"></div>
+        </div>
+      </div>
+
+      <div id="shop-row">
+        <div class="shop-controls">
+          <button id="btn-levelup" class="btn btn-level">升人口 <span id="levelup-cost">5金</span></button>
+          <button id="btn-refresh" class="btn btn-refresh">刷新 <span id="refresh-cost">2金</span></button>
+          <button id="btn-lock" class="btn btn-ghost">锁店</button>
+          <div id="odds-strip" class="odds-strip"></div>
+        </div>
+        <div id="shop-slots" class="shop-slots"></div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 2★ 武器改装弹窗 -->
+  <div id="mod-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2 id="mod-title">武器改装二选一</h2>
+      <p id="mod-sub" class="muted"></p>
+      <div id="mod-choices" class="choice-grid"></div>
+    </div>
+  </div>
+
+  <!-- 海克斯三选一弹窗 -->
+  <div id="hex-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <h2>BOSS 已击破 · 选择海克斯强化</h2>
+      <p class="muted">选择一个全局强化迎接下一阶段</p>
+      <div id="hex-choices" class="choice-grid three"></div>
+    </div>
+  </div>
+
+  <!-- 图鉴弹窗 -->
+  <div id="codex-modal" class="modal hidden">
+    <div class="modal-card codex">
+      <div class="codex-header">
+        <h2>《枪阵防线》作战图鉴</h2>
+        <div class="codex-tabs">
+          <button class="tab-btn active" data-tab="units">角色(20)</button>
+          <button class="tab-btn" data-tab="weapons">武器(20)</button>
+          <button class="tab-btn" data-tab="hexes">海克斯(18)</button>
+          <button class="tab-btn" data-tab="traits">羁绊(12)</button>
+        </div>
+        <button id="btn-close-codex" class="btn btn-ghost">关闭</button>
+      </div>
+      <div id="codex-body" class="codex-body"></div>
+    </div>
+  </div>
+
+  <!-- 结算弹窗 -->
+  <div id="end-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2 id="end-title">防线失守</h2>
+      <p id="end-desc" class="muted"></p>
+      <button id="btn-restart" class="btn btn-primary" style="margin-top:16px;">重新部署</button>
+    </div>
+  </div>
+
+  <!-- 拖拽浮标 -->
+  <div id="drag-ghost" class="hidden"></div>
+
+  <script src="data.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>

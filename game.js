@@ -1,0 +1,1739 @@
+// 《枪阵防线》v2.0 像素战术核心引擎
+// - 20×7 超宽横向双S战场 (1280×448, TILE=64)
+// - 三职业部署规则：近战(路径+阻挡) / 远程(高台+配枪) / 辅助指挥(高台+禁枪)
+// - 全角色血量+护甲，敌人攻击优先打近战
+// - 全拖拽 + 悬停预览 + 点击波纹 + 禁用浏览器快捷键/手势
+// - 敌人数值 ×3，经济减半，人口上限 20
+
+const COLS = 20;
+const ROWS = 7;
+const TILE = 64; // 1280x448
+
+// 横向双 S 型战术长路径
+const PATH_CELLS = [
+  [0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],
+  [6,2],[6,3],[6,4],[6,5],
+  [7,5],[8,5],[9,5],[10,5],
+  [10,4],[10,3],[10,2],[10,1],
+  [11,1],[12,1],[13,1],[14,1],
+  [14,2],[14,3],[14,4],[14,5],
+  [15,5],[16,5],[17,5],[18,5],[19,5],
+];
+const PATH_SET = new Set(PATH_CELLS.map(([c, r]) => `${c},${r}`));
+const WAYPOINTS = PATH_CELLS.map(([c, r]) => ({ x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 }));
+
+// 图片资源缓存
+const IMG_CACHE = {};
+function loadSprite(src) {
+  if (IMG_CACHE[src]) return IMG_CACHE[src];
+  const img = new Image();
+  img._ok = false;
+  img.onload = () => { img._ok = true; };
+  img.src = src;
+  IMG_CACHE[src] = img;
+  return img;
+}
+function unitImgSrc(id) { return `assets/units/${id}.png`; }
+function weaponImgSrc(id) { return `assets/weapons/${id}.png`; }
+function enemyImgSrc(e) {
+  if (e.boss && e.bossWave) return `assets/enemies/boss_${e.bossWave}.png`;
+  return `assets/enemies/enemy_${e.kind}.png`;
+}
+function preloadAllSprites() {
+  for (const u of UNITS) loadSprite(unitImgSrc(u.id));
+  for (const w of WEAPONS) loadSprite(weaponImgSrc(w.id));
+  for (const k of ['swarm', 'heavy', 'stealth', 'fast', 'split', 'healer']) loadSprite(`assets/enemies/enemy_${k}.png`);
+  for (const w of [5, 10, 15, 20, 25]) loadSprite(`assets/enemies/boss_${w}.png`);
+}
+function drawSharpImg(img, x, y, size) {
+  if (!img || !img._ok) return false;
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(img, Math.round(x), Math.round(y), Math.round(size), Math.round(size));
+  ctx.restore();
+  return true;
+}
+
+// ===============================
+// 禁用浏览器快捷键与手势
+// ===============================
+function installInputGuards() {
+  document.addEventListener('contextmenu', e => e.preventDefault());
+  document.addEventListener('dragstart', e => e.preventDefault());
+  document.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) e.preventDefault(); }, { passive: false });
+  document.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      if (['s','f','r','p','g','a','d','e','u','o','+','-','=','0'].includes(k)) e.preventDefault();
+    }
+    if (['f1','f2','f3','f4','f5','f6','f7','f11'].includes(k)) e.preventDefault();
+  }, { passive: false });
+}
+
+// 全局状态
+let state = null;
+let uidCounter = 1;
+const nextUid = () => uidCounter++;
+
+const canvas = document.getElementById('game-canvas');
+const ctx = canvas.getContext('2d');
+const dragGhost = document.getElementById('drag-ghost');
+
+// 交互状态
+let hoverCell = null; // { c, r }
+let hoverSynergy = null; // { kind: 'unit'|'weapon', id }
+let dragState = null; // { kind: 'board'|'unitBench'|'weaponBench', key?, uid?, imgSrc, moved:false, startX, startY }
+
+function createInitialState() {
+  return {
+    wave: 1,
+    maxWaves: 25,
+    hp: 20,
+    gold: 8,        // 经济减半
+    level: 4,       // 初期4人口方便布阵近战+远程+辅助
+    freeRefreshes: 0,
+    locked: false,
+    speed: 1,
+    phase: 'prep',
+    autoWave: false,
+    autoWaveTimer: 0,
+
+    board: {},
+    unitBench: [],
+    weaponBench: [],
+    shop: [],
+    hexes: [],
+    pendingModQueue: [],
+    pendingHexPick: false,
+    selected: null,
+
+    enemies: [],
+    projectiles: [],
+    beams: [],
+    zones: [],
+    mines: [],
+    turrets: [],
+    particles: [],
+    floats: [],
+    spawnQueue: [],
+    spawnTimer: 0,
+    waveTime: 0,
+    waveLeaked: 0,
+    killCounterForSupplier: 0,
+    supplierGoldThisWave: 0,
+    syn: { unitCounts: {}, unitActive: {}, weaponCounts: {}, weaponActive: {} },
+    ended: false,
+  };
+}
+
+function makeUnitInst(defId, star = 1) {
+  const def = UNIT_MAP[defId];
+  const maxHp = Math.round(def.hp * Math.pow(1.55, star - 1));
+  return {
+    uid: nextUid(), defId, star, weapon: null,
+    hp: maxHp, maxHp, dead: false,
+    cd: 0, angle: 0, shotCount: 0,
+    skillTimer: 0, overclockTimer: 0, spinStacks: 0,
+    lastTargetUid: null, boostTimer: 0, recoil: 0, hitFlash: 0,
+  };
+}
+function makeWeaponInst(defId, star = 1) {
+  return { uid: nextUid(), defId, star, mods: [] };
+}
+
+function hasHex(id) { return state.hexes.includes(id); }
+function getMaxPop() { return Math.min(MAX_POP_CAP, state.level + (hasHex('h_expand') ? 2 : 0)); }
+function getBoardUnits() {
+  return Object.entries(state.board).map(([key, unit]) => {
+    const [c, r] = key.split(',').map(Number);
+    return { key, c, r, x: c * TILE + TILE / 2, y: r * TILE + TILE / 2, unit };
+  });
+}
+function getBoardPop() { return Object.keys(state.board).length; }
+
+function sellValue(cost, star) {
+  const raw = Math.max(1, cost) * Math.pow(3, star - 1);
+  if (hasHex('h_recycle') || (state.syn.unitActive['后勤'] || 0) >= 4) return raw;
+  return Math.max(1, Math.floor(raw * 0.5)); // 经济减半
+}
+function calcInterest() {
+  if (hasHex('h_urf')) return 0;
+  const cap = hasHex('h_compound') ? 5 : 3; // 减半利息上限
+  return Math.min(cap, Math.floor(state.gold / 10));
+}
+
+function canPlaceUnitOnCell(unit, c, r) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+  const def = UNIT_MAP[unit.defId];
+  const isPath = PATH_SET.has(`${c},${r}`);
+  if (def.role === 'melee') return isPath;       // 近战必须放路径
+  return !isPath;                                 // 远程/辅助必须放高台
+}
+function canEquipWeaponOnUnit(unit) {
+  const def = UNIT_MAP[unit.defId];
+  return def.role !== 'support';                  // 辅助/指挥禁枪
+}
+
+function recomputeUnitMaxHp(u) {
+  const def = UNIT_MAP[u.defId];
+  const newMax = Math.round(def.hp * Math.pow(1.55, u.star - 1));
+  u.maxHp = newMax;
+  if (state.phase !== 'battle') { u.hp = newMax; u.dead = false; }
+}
+
+// ===============================
+// 羁绊计算
+// ===============================
+function recomputeSynergies() {
+  const unitCounts = {};
+  const uniqueUnits = new Set();
+  const weaponCounts = {};
+  for (const { unit } of getBoardUnits()) {
+    const def = UNIT_MAP[unit.defId];
+    if (!uniqueUnits.has(unit.defId)) {
+      uniqueUnits.add(unit.defId);
+      for (const t of def.traits) unitCounts[t] = (unitCounts[t] || 0) + 1;
+    }
+    if (unit.weapon) {
+      for (const t of WEAPON_MAP[unit.weapon.defId].traits) weaponCounts[t] = (weaponCounts[t] || 0) + 1;
+    }
+  }
+  const unitActive = {};
+  for (const [k, def] of Object.entries(UNIT_TRAITS)) {
+    let tier = 0;
+    for (const th of def.thresholds) if ((unitCounts[k] || 0) >= th) tier = th;
+    unitActive[k] = tier;
+  }
+  const weaponActive = {};
+  for (const [k, def] of Object.entries(WEAPON_TRAITS)) {
+    let tier = 0;
+    for (const th of def.thresholds) if ((weaponCounts[k] || 0) >= th) tier = th;
+    weaponActive[k] = tier;
+  }
+  state.syn = { unitCounts, unitActive, weaponCounts, weaponActive };
+}
+
+// ===============================
+// 商店与升星
+// ===============================
+function rollCostForLevel(level) {
+  const odds = getShopOdds(level);
+  let r = Math.random() * 100;
+  for (let i = 0; i < odds.length; i++) {
+    r -= odds[i];
+    if (r <= 0) return i + 1;
+  }
+  return 1;
+}
+function pickRandomByCost(list, cost) {
+  const pool = list.filter(x => x.cost === cost);
+  if (pool.length) return pool[Math.floor(Math.random() * pool.length)];
+  const fb = list.filter(x => x.cost <= cost);
+  return fb[Math.floor(Math.random() * fb.length)] || list[0];
+}
+function rollShop(force = false) {
+  if (state.locked && !force) return;
+  const types = ['unit', 'unit', 'weapon', 'weapon', Math.random() < 0.5 ? 'unit' : 'weapon'];
+  for (let i = types.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [types[i], types[j]] = [types[j], types[i]];
+  }
+  state.shop = types.map(kind => {
+    const cost = rollCostForLevel(state.level);
+    const def = kind === 'unit' ? pickRandomByCost(UNITS, cost) : pickRandomByCost(WEAPONS, cost);
+    return { kind, defId: def.id, cost: def.cost, sold: false };
+  });
+}
+
+function buyShopSlot(idx) {
+  const slot = state.shop[idx];
+  if (!slot || slot.sold) return;
+  if (state.gold < slot.cost) { showToast('金币不足'); return; }
+  if (slot.kind === 'unit') {
+    const canAutoMerge = countUnitCopies(slot.defId, 1) >= 2;
+    if (state.unitBench.length >= 10 && !canAutoMerge) { showToast('备战席已满'); return; }
+    state.gold -= slot.cost;
+    slot.sold = true;
+    state.unitBench.push(makeUnitInst(slot.defId, 1));
+    tryMergeUnits();
+  } else {
+    const canAutoMerge = countWeaponCopies(slot.defId, 1) >= 2;
+    if (state.weaponBench.length >= 12 && !canAutoMerge) { showToast('军械库已满'); return; }
+    state.gold -= slot.cost;
+    slot.sold = true;
+    state.weaponBench.push(makeWeaponInst(slot.defId, 1));
+    tryMergeWeapons();
+  }
+  recomputeSynergies();
+  renderAll();
+}
+
+function countUnitCopies(defId, star) {
+  let c = 0;
+  for (const { unit } of getBoardUnits()) if (unit.defId === defId && unit.star === star) c++;
+  for (const u of state.unitBench) if (u.defId === defId && u.star === star) c++;
+  return c;
+}
+function countWeaponCopies(defId, star) {
+  let c = 0;
+  for (const { unit } of getBoardUnits()) if (unit.weapon && unit.weapon.defId === defId && unit.weapon.star === star) c++;
+  for (const w of state.weaponBench) if (w.defId === defId && w.star === star) c++;
+  return c;
+}
+
+function tryMergeUnits() {
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (const star of [1, 2]) {
+      const groups = {};
+      for (const { key, unit } of getBoardUnits()) if (unit.star === star) (groups[unit.defId] ||= []).push({ loc: 'board', key, unit });
+      for (const u of state.unitBench) if (u.star === star) (groups[u.defId] ||= []).push({ loc: 'bench', unit: u });
+      for (const [defId, list] of Object.entries(groups)) {
+        if (list.length >= 3) {
+          list.sort((a, b) => (b.loc === 'board') - (a.loc === 'board') || (!!b.unit.weapon) - (!!a.unit.weapon));
+          const keep = list[0];
+          keep.unit.star = star + 1;
+          recomputeUnitMaxHp(keep.unit);
+          for (const item of [list[1], list[2]]) {
+            if (item.unit.weapon) {
+              if (!keep.unit.weapon && canEquipWeaponOnUnit(keep.unit)) keep.unit.weapon = item.unit.weapon;
+              else state.weaponBench.push(item.unit.weapon);
+            }
+            if (item.loc === 'board') delete state.board[item.key];
+            else state.unitBench = state.unitBench.filter(u => u.uid !== item.unit.uid);
+          }
+          showToast(`升星！${UNIT_MAP[defId].name} 晋升 ${star + 1}★`);
+          merged = true; break;
+        }
+      }
+      if (merged) break;
+    }
+  }
+}
+
+function tryMergeWeapons() {
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (const star of [1, 2]) {
+      const groups = {};
+      for (const { unit } of getBoardUnits()) if (unit.weapon && unit.weapon.star === star) (groups[unit.weapon.defId] ||= []).push({ loc: 'equipped', unit, weapon: unit.weapon });
+      for (const w of state.weaponBench) if (w.star === star) (groups[w.defId] ||= []).push({ loc: 'bench', weapon: w });
+      for (const [defId, list] of Object.entries(groups)) {
+        if (list.length >= 3) {
+          list.sort((a, b) => (b.loc === 'equipped') - (a.loc === 'equipped'));
+          const keep = list[0];
+          keep.weapon.star = star + 1;
+          for (const item of [list[1], list[2]]) {
+            if (item.loc === 'equipped') item.unit.weapon = null;
+            else state.weaponBench = state.weaponBench.filter(w => w.uid !== item.weapon.uid);
+          }
+          const wdef = WEAPON_MAP[defId];
+          if (keep.weapon.star === 2) {
+            if (hasHex('h_dualmod')) { keep.weapon.mods = ['A', 'B']; showToast(`双倍改装！${wdef.name} 获得 A+B`); }
+            else { state.pendingModQueue.push(keep.weapon); showToast(`${wdef.name} 升至 2★，选择改装！`); }
+          } else showToast(`终极质变！${wdef.name} 晋升 3★！`);
+          merged = true; break;
+        }
+      }
+      if (merged) break;
+    }
+  }
+  processModQueue();
+}
+
+function processModQueue() {
+  if (!state.pendingModQueue.length) return;
+  if (!document.getElementById('mod-modal').classList.contains('hidden')) return;
+  if (!document.getElementById('hex-modal').classList.contains('hidden')) return;
+  const w = state.pendingModQueue[0];
+  const wdef = WEAPON_MAP[w.defId];
+  const modal = document.getElementById('mod-modal');
+  document.getElementById('mod-title').textContent = `${wdef.name} · 2★ 改装二选一`;
+  document.getElementById('mod-sub').textContent = `3★ 终极质变：${wdef.star3Desc}`;
+  const box = document.getElementById('mod-choices');
+  box.innerHTML = '';
+  for (const key of ['A', 'B']) {
+    const m = wdef.mods[key];
+    const card = document.createElement('div');
+    card.className = 'choice-card gold';
+    card.innerHTML = `<h3>[${key}] ${m.name}</h3><p>${m.desc}</p>`;
+    card.onclick = () => {
+      w.mods = [key]; state.pendingModQueue.shift(); modal.classList.add('hidden');
+      showToast(`${wdef.name} 已装配 [${m.name}]`); renderAll(); processModQueue();
+      if (state.pendingHexPick && !state.pendingModQueue.length) openHexModal();
+    };
+    box.appendChild(card);
+  }
+  modal.classList.remove('hidden');
+}
+
+function openHexModal() {
+  if (state.pendingModQueue.length) return;
+  state.pendingHexPick = false;
+  const w = state.wave - 1;
+  const tiers = w >= 20 ? ['prism'] : w === 15 ? ['gold', 'prism'] : w === 10 ? ['gold'] : ['silver', 'gold'];
+  const avail = HEXES.filter(h => !state.hexes.includes(h.id) && tiers.includes(h.tier));
+  const pool = (avail.length >= 3 ? avail : HEXES.filter(h => !state.hexes.includes(h.id))).sort(() => Math.random() - 0.5).slice(0, 3);
+  const modal = document.getElementById('hex-modal');
+  const box = document.getElementById('hex-choices');
+  box.innerHTML = '';
+  for (const h of pool) {
+    const card = document.createElement('div');
+    card.className = `choice-card ${h.tier}`;
+    card.innerHTML = `<div style="font-size:10px;opacity:.8">${h.tier === 'silver' ? '银色' : h.tier === 'gold' ? '金色' : '彩色'}海克斯</div><h3>${h.name}</h3><p>${h.desc}</p>`;
+    card.onclick = () => { applyHex(h.id); modal.classList.add('hidden'); renderAll(); };
+    box.appendChild(card);
+  }
+  modal.classList.remove('hidden');
+}
+
+function applyHex(id) {
+  state.hexes.push(id);
+  if (id === 'h_subsidy') { state.gold += 5; state.freeRefreshes += 3; }
+  else if (id === 'h_arsenal') {
+    const w5 = WEAPONS.filter(w => w.cost === 5);
+    const u4 = UNITS.filter(u => u.cost === 4);
+    state.weaponBench.push(makeWeaponInst(w5[Math.floor(Math.random() * w5.length)].id, 1));
+    state.unitBench.push(makeUnitInst(u4[Math.floor(Math.random() * u4.length)].id, 1));
+    tryMergeUnits(); tryMergeWeapons();
+  } else if (id === 'h_leap') {
+    const all2 = [];
+    for (const { unit } of getBoardUnits()) if (unit.weapon && unit.weapon.star === 2) all2.push(unit.weapon);
+    for (const w of state.weaponBench) if (w.star === 2) all2.push(w);
+    if (all2.length) { const t = all2[Math.floor(Math.random() * all2.length)]; t.star = 3; showToast(`${WEAPON_MAP[t.defId].name} 直升 3★！`); }
+    else { state.gold += 6; showToast('暂无2★武器，+6金币'); }
+  } else if (id === 'h_dualmod') {
+    for (const { unit } of getBoardUnits()) if (unit.weapon && unit.weapon.star >= 2) unit.weapon.mods = ['A', 'B'];
+    for (const w of state.weaponBench) if (w.star >= 2) w.mods = ['A', 'B'];
+  }
+  recomputeSynergies();
+  showToast(`获得海克斯：${HEX_MAP[id].name}`);
+}
+
+// ===============================
+// 波次生成（数值 ×3 + 敌人攻击力）
+// ===============================
+function buildWaveQueue(wave) {
+  const q = [];
+  const scale = Math.pow(1.26, wave - 1);
+  const baseHp = 52 * scale * 3;      // 血量 ×3
+  const baseAtk = 14 * Math.pow(1.14, wave - 1);
+  const count = 12 + Math.floor(wave * 1.6);
+
+  const pushEnemy = (kind, delay = 0.52) => {
+    let e = {
+      uid: nextUid(), kind, wp: 0, x: WAYPOINTS[0].x - 28, y: WAYPOINTS[0].y,
+      hp: baseHp, maxHp: baseHp, atk: baseAtk, atkCd: 0, atkRange: 42,
+      shield: 0, armor: 0, speed: 1.0, radius: 13, color: '#cbd5e1',
+      stealth: false, heavy: false, fast: false, split: false, healer: false, boss: false,
+      blockedBy: null, reward: wave % 2 === 0 ? 1 : 0, // 经济减半
+      delay, slow: 0, slowT: 0, stunT: 0, burnDps: 0, burnT: 0, vuln: 0, vulnT: 0, shockT: 0, shred: 0, shredT: 0,
+      healCd: 2.6,
+    };
+    if (kind === 'swarm') { e.hp = baseHp * 0.7; e.atk = baseAtk * 0.85; e.speed = 1.12; e.radius = 11; e.delay = 0.34; }
+    else if (kind === 'heavy') { e.hp = baseHp * 2.1; e.atk = baseAtk * 1.45; e.armor = 0.42; e.speed = 0.72; e.radius = 16; e.heavy = true; e.delay = 0.75; }
+    else if (kind === 'stealth') { e.hp = baseHp * 1.1; e.atk = baseAtk * 1.15; e.speed = 1.12; e.radius = 12; e.stealth = true; }
+    else if (kind === 'fast') { e.hp = baseHp * 0.82; e.atk = baseAtk * 0.9; e.speed = 1.55; e.radius = 11; e.fast = true; e.delay = 0.42; }
+    else if (kind === 'split') { e.hp = baseHp * 1.55; e.atk = baseAtk * 1.1; e.speed = 0.84; e.radius = 16; e.split = true; e.delay = 0.7; }
+    else if (kind === 'healer') { e.hp = baseHp * 1.35; e.atk = baseAtk * 0.7; e.speed = 0.88; e.radius = 13; e.healer = true; e.atkRange = 135; }
+    e.maxHp = e.hp;
+    q.push(e);
+  };
+
+  for (let i = 0; i < count; i++) {
+    if (wave <= 2) pushEnemy('swarm', 0.58);
+    else if (wave <= 4) pushEnemy(i % 4 === 0 ? 'heavy' : 'swarm', 0.5);
+    else if (wave <= 7) pushEnemy(i % 5 === 0 ? 'stealth' : i % 4 === 1 ? 'heavy' : 'swarm', 0.46);
+    else if (wave <= 11) pushEnemy(['swarm','heavy','fast','stealth'][i % 4], 0.4);
+    else if (wave <= 17) pushEnemy(['swarm','heavy','fast','stealth','split','healer'][i % 6], 0.36);
+    else pushEnemy(['heavy','fast','stealth','split','healer','heavy'][i % 6], 0.3);
+  }
+
+  if (BOSSES[wave]) {
+    const b = BOSSES[wave];
+    q.push({
+      uid: nextUid(), kind: 'boss', name: b.name, bossWave: wave,
+      wp: 0, x: WAYPOINTS[0].x - 36, y: WAYPOINTS[0].y,
+      hp: b.hp, maxHp: b.hp, atk: b.atk, atkCd: 0, atkRange: 64,
+      shield: b.traits.includes('shield') ? Math.floor(b.hp * 0.22) : 0,
+      maxShield: b.traits.includes('shield') ? Math.floor(b.hp * 0.22) : 0,
+      armor: b.armor, speed: b.speed, radius: b.radius, color: b.color,
+      stealth: false, heavy: true, boss: true, bossTraits: b.traits,
+      blockedBy: null, reward: b.reward, delay: 1.2,
+      slow: 0, slowT: 0, stunT: 0, burnDps: 0, burnT: 0, vuln: 0, vulnT: 0, shockT: 0, shred: 0, shredT: 0,
+      stealthCd: 4, shieldCd: 11, summonCd: 7.5, splitDoneHp: 0.75,
+    });
+  }
+  return q;
+}
+
+function startWave() {
+  if (state.phase !== 'prep' || state.wave > state.maxWaves) return;
+  recomputeSynergies();
+  // 复活所有上阵角色并满血
+  for (const { unit } of getBoardUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
+  state.phase = 'battle';
+  state.spawnQueue = buildWaveQueue(state.wave);
+  state.spawnTimer = 0.2;
+  state.waveTime = 0;
+  state.waveLeaked = 0;
+  state.supplierGoldThisWave = 0;
+  state.killCounterForSupplier = 0;
+  state.mines = [];
+  state.turrets = [];
+  state.zones = [];
+  state.beams = [];
+
+  const engTier = state.syn.unitActive['工兵'] || 0;
+  if (engTier >= 4) {
+    let cnt = engTier >= 6 ? 4 : 2;
+    if (hasHex('h_auto')) cnt *= 2;
+    for (let i = 0; i < cnt; i++) {
+      const idx = Math.floor((i + 1) * PATH_CELLS.length / (cnt + 1));
+      const p = WAYPOINTS[Math.min(PATH_CELLS.length - 1, idx)];
+      state.mines.push({ x: p.x, y: p.y, dmg: 220 + state.wave * 40, radius: 75, armed: true });
+    }
+  }
+  for (const { x, y, unit } of getBoardUnits()) {
+    if (unit.defId === 'u_combating') {
+      const cnt = unit.star >= 3 ? 2 : 1;
+      for (let i = 0; i < cnt; i++) state.turrets.push({ x: x + (i === 0 ? -18 : 18), y: y + 20, cd: 0 });
+    }
+  }
+  showBanner(BOSSES[state.wave] ? `⚠ BOSS ${state.wave}：${BOSSES[state.wave].name}` : `波次 ${state.wave} 敌袭`);
+  renderTopbar();
+}
+
+function finishWave() {
+  state.phase = 'prep';
+  // 全员满血复活
+  for (const { unit } of getBoardUnits()) { recomputeUnitMaxHp(unit); unit.hp = unit.maxHp; unit.dead = false; }
+
+  const baseGold = Math.max(2, Math.floor((5 + Math.floor(state.wave / 3)) * 0.5)); // 减半
+  const interest = calcInterest();
+  const flawless = state.waveLeaked === 0 ? 1 : 0;
+  const logiTier = state.syn.unitActive['后勤'] || 0;
+  const logiGold = logiTier >= 4 ? 3 : logiTier >= 2 ? 1 : 0;
+  let extra = 0;
+  for (const { unit } of getBoardUnits()) {
+    if (unit.defId === 'u_commander') { extra += 1; state.freeRefreshes += 1; }
+    if (unit.defId === 'u_armorer' && state.locked) state.freeRefreshes += 1;
+  }
+  if (logiTier >= 4) state.freeRefreshes += 1;
+  const total = baseGold + interest + flawless + logiGold + extra;
+  state.gold += total;
+
+  const cleared = state.wave;
+  state.wave += 1;
+  if (cleared >= state.maxWaves) {
+    state.ended = true; state.phase = 'end';
+    document.getElementById('end-title').textContent = '防线全胜 · 恭喜通关！';
+    document.getElementById('end-desc').textContent = `已守住全部 25 波并击破终局·钢铁巨像！剩余HP：${state.hp}`;
+    document.getElementById('end-modal').classList.remove('hidden');
+    renderAll(); return;
+  }
+  if (BOSSES[cleared]) { state.pendingHexPick = true; openHexModal(); }
+  rollShop(false);
+  showToast(`波次 ${cleared} 守住：+${total}金（利息${interest}）· 全员已归位`);
+  state.autoWaveTimer = 1.6;
+  renderAll();
+}
+
+// ===============================
+// 战斗属性 & 伤害
+// ===============================
+function getUnitStats(entry) {
+  const { unit } = entry;
+  const udef = UNIT_MAP[unit.defId];
+  const w = unit.weapon;
+  const wdef = w ? WEAPON_MAP[w.defId] : (udef.role === 'melee' ? DEFAULT_MELEE_WEAPON : DEFAULT_WEAPON);
+  const uStarMult = Math.pow(1.55, unit.star - 1);
+  const wStarMult = w ? Math.pow(1.5, w.star - 1) : 1;
+
+  let dmg = wdef.dmg * udef.dmgMult * uStarMult * wStarMult;
+  let rate = wdef.rate * udef.asMult;
+  let range = wdef.range * (1 + udef.rangeBonus);
+  let splash = (wdef.splash || 0) * (1 + (udef.aoeMult || 0));
+  let pierce = wdef.pierce || 0;
+  let pellets = wdef.pellets || 1;
+  let knockback = wdef.knockback || 0;
+  let critChance = 0.05;
+  let critMult = 1.65;
+  let armorPen = 0;
+  let unitArmor = udef.armor || 0;
+  let antiStealth = !!udef.antiStealth || hasHex('h_radar');
+  let slowOnHit = udef.id === 'u_shield' ? 0.25 : 0;
+
+  const ut = state.syn.unitActive;
+  if (ut['尖兵'] && udef.traits.includes('尖兵')) {
+    const t = ut['尖兵'];
+    critChance += t === 6 ? 0.5 : t === 4 ? 0.3 : 0.15;
+    critMult += t === 6 ? 1.0 : t === 4 ? 0.55 : 0.25;
+  }
+  if (ut['工兵']) rate *= 1 + (ut['工兵'] === 6 ? 0.35 : ut['工兵'] === 4 ? 0.2 : 0.1);
+  if (ut['侦察']) {
+    if (udef.traits.includes('侦察')) { range *= 1.15; antiStealth = true; }
+    if (ut['侦察'] >= 4) antiStealth = true;
+    if (ut['侦察'] >= 6) { range *= 1.3; critChance += 0.2; }
+  }
+  if (ut['重装'] && udef.traits.includes('重装')) {
+    dmg *= ut['重装'] >= 4 ? 1.45 : 1.2;
+    unitArmor = Math.min(0.78, unitArmor + (ut['重装'] >= 4 ? 0.25 : 0.15));
+    slowOnHit = Math.max(slowOnHit, ut['重装'] >= 4 ? 0.3 : 0.15);
+  }
+  const cmdTier = ut['指挥'] || 0;
+  if (cmdTier > 0) {
+    const auraR = (cmdTier >= 6 ? 3 : 2) * TILE;
+    for (const o of getBoardUnits()) {
+      if (o.unit.dead || !UNIT_MAP[o.unit.defId].traits.includes('指挥')) continue;
+      const d = Math.hypot(o.x - entry.x, o.y - entry.y);
+      if (d <= auraR || o.unit.defId === 'u_commander') {
+        const m = d <= auraR ? 1 : 0.6;
+        rate *= 1 + (cmdTier === 6 ? 0.35 : cmdTier === 4 ? 0.22 : 0.12) * m;
+        dmg *= 1 + (cmdTier === 6 ? 0.28 : cmdTier === 4 ? 0.18 : 0.1) * m;
+        break;
+      }
+    }
+  }
+  if (udef.id === 'u_tech' && w && w.star >= 2) rate *= w.star >= 3 ? 1.35 : 1.18;
+  if (udef.id === 'u_mechanic' && state.waveTime < 10) rate *= 1.25;
+  if (unit.overclockTimer > 0) { rate *= 1.45; pierce += 1; }
+  if (unit.boostTimer > 0) { rate *= 1.35; critChance += 0.2; }
+
+  const wt = state.syn.weaponActive;
+  if (w) {
+    if (wt['突击'] && wdef.traits.includes('突击')) {
+      dmg *= wt['突击'] === 6 ? 1.45 : wt['突击'] === 4 ? 1.25 : 1.12;
+      rate *= 1 + Math.min(10, unit.spinStacks) * (wt['突击'] === 6 ? 0.05 : wt['突击'] === 4 ? 0.03 : 0.02);
+    }
+    if (wt['重炮'] && wdef.traits.includes('重炮')) {
+      range *= wt['重炮'] === 5 ? 1.5 : wt['重炮'] === 3 ? 1.3 : 1.15;
+      splash *= wt['重炮'] === 5 ? 1.55 : wt['重炮'] === 3 ? 1.3 : 1.15;
+    }
+    if (wt['狙击'] && wdef.traits.includes('狙击')) {
+      range *= wt['狙击'] >= 4 ? 1.4 : 1.2;
+      armorPen = Math.max(armorPen, wt['狙击'] >= 4 ? 0.55 : 0.25);
+    }
+    if (wt['机枪'] && wdef.traits.includes('机枪')) rate *= wt['机枪'] === 6 ? 1.55 : wt['机枪'] === 4 ? 1.32 : 1.15;
+    const mods = w.mods || [];
+    if (wdef.id === 'w_rifle') { if (mods.includes('A')) pierce += 1; if (mods.includes('B')) rate *= 1.3; }
+    if (wdef.id === 'w_shotgun_old') { if (mods.includes('A')) pellets += 3; if (mods.includes('B')) knockback *= 2; }
+    if (wdef.id === 'w_mortar_old' && w.star >= 3) splash *= 1.5;
+    if (wdef.id === 'w_bolt_sniper' && mods.includes('A')) pierce += 2;
+    if (wdef.id === 'w_smg' && mods.includes('B')) rate *= 1.45;
+    if (wdef.id === 'w_flame' && mods.includes('B')) { range *= 1.4; armorPen += 0.25; }
+    if (wdef.id === 'w_pump') { if (mods.includes('A')) splash *= 1.6; if (mods.includes('B')) knockback *= 2; }
+    if (wdef.id === 'w_lmg') { if (mods.includes('A')) rate *= 1 + Math.min(10, unit.spinStacks) * 0.06; if (mods.includes('B')) { range *= 1.25; dmg *= 1.2; } }
+    if (wdef.id === 'w_dmr') { if (mods.includes('A')) critChance += 0.25; if (mods.includes('B')) rate *= 1.4; }
+    if (wdef.id === 'w_he_mortar' && mods.includes('A')) dmg *= 1.35;
+    if (wdef.id === 'w_ap_shotgun') { if (mods.includes('A')) armorPen += 0.4; if (mods.includes('B')) rate *= 1.45; }
+    if (wdef.id === 'w_gatling' && mods.includes('B')) rate *= 1 + Math.min(12, unit.spinStacks) * 0.08;
+    if (wdef.id === 'w_railgun' && mods.includes('B')) dmg *= 1.55;
+  }
+
+  if (hasHex('h_barrel')) range *= 1.18;
+  if (hasHex('h_auto')) range *= 1.5;
+  if (hasHex('h_urf')) { rate *= 1.45; range *= 1.2; }
+  if (hasHex('h_ammo') && (!w || w.star === 1)) rate *= 1.25;
+  if (hasHex('h_goldturret')) dmg *= 1 + Math.min(0.6, Math.floor(state.gold / 10) * 0.1);
+  if (hasHex('h_sniper_bible') && w && wdef.traits.includes('狙击')) { critChance += 0.25; armorPen = 1; }
+
+  return { dmg, rate, rangePx: range * TILE, splashPx: splash * TILE, pierce, pellets, knockback, critChance, critMult, armorPen, unitArmor, antiStealth, slowOnHit, wdef, udef };
+}
+
+function findTarget(entry, stats) {
+  const preferHigh = stats.wdef.traits.includes('狙击');
+  let best = null, bestScore = -1;
+  for (const e of state.enemies) {
+    if (e.hp <= 0 || (e.stealth && !stats.antiStealth)) continue;
+    const d = Math.hypot(e.x - entry.x, e.y - entry.y);
+    if (d > stats.rangePx) continue;
+    const score = preferHigh ? (e.boss ? 1e9 : e.hp) : e.wp * 1000 - d;
+    if (score > bestScore) { bestScore = score; best = e; }
+  }
+  return best;
+}
+
+function dealDamage(enemy, rawDmg, opts = {}) {
+  if (enemy.hp <= 0) return false;
+  let dmg = rawDmg;
+  const stats = opts.stats;
+  if ((state.syn.unitActive['侦察'] || 0) >= 4 && (enemy.stealth || enemy.fast)) dmg *= 1.25;
+  if (hasHex('h_radar') && enemy.stealth) dmg *= 1.15;
+  if (stats && stats.udef.id === 'u_hunter' && enemy.hp / enemy.maxHp < 0.35) dmg *= 1.6;
+  if (enemy.vulnT > 0) dmg *= 1 + enemy.vuln;
+  let armor = Math.max(0, enemy.armor - (enemy.shredT > 0 ? enemy.shred : 0));
+  if (opts.armorPen) armor = Math.max(0, armor * (1 - opts.armorPen));
+  if (opts.trueDmg) armor = 0;
+  dmg *= (1 - armor);
+  let crit = false;
+  if (opts.forceCrit || (opts.critChance && Math.random() < opts.critChance)) {
+    dmg *= (opts.critMult || 1.65); crit = true;
+  }
+  dmg = Math.max(1, dmg);
+  if (enemy.shield > 0) { const abs = Math.min(enemy.shield, dmg); enemy.shield -= abs; dmg -= abs; }
+  enemy.hp -= dmg;
+
+  if (state.floats.length < 70 && (!opts.dot || Math.random() < 0.35)) {
+    state.floats.push({ x: enemy.x + (Math.random()-0.5)*10, y: enemy.y - enemy.radius - 3, text: Math.round(dmg) + (crit ? '!' : ''), color: opts.trueDmg ? '#fde047' : crit ? '#fbbf24' : '#e2e8f0', size: crit ? 13 : 10, life: 0.6 });
+  }
+  if (enemy.hp <= 0) { onEnemyKilled(enemy, opts); return true; }
+  return false;
+}
+
+function onEnemyKilled(e, opts) {
+  state.gold += e.reward;
+  spawnBurst(e.x, e.y, e.boss ? 24 : 7, e.color);
+  if (state.supplierGoldThisWave < 2 && getBoardUnits().some(b => !b.unit.dead && b.unit.defId === 'u_supplier')) {
+    state.killCounterForSupplier++;
+    if (state.killCounterForSupplier >= 16) {
+      state.killCounterForSupplier = 0; state.supplierGoldThisWave++; state.gold += 1;
+      state.floats.push({ x: e.x, y: e.y - 16, text: '+1金', color: '#fbbf24', size: 11, life: 0.8 });
+    }
+  }
+  if (e.split) {
+    for (let i = 0; i < 3; i++) {
+      state.enemies.push({
+        uid: nextUid(), kind: 'swarm', wp: e.wp, x: e.x + (Math.random()-0.5)*18, y: e.y + (Math.random()-0.5)*18,
+        hp: e.maxHp * 0.25, maxHp: e.maxHp * 0.25, atk: e.atk * 0.5, atkCd: 0, atkRange: 38,
+        shield: 0, armor: 0, speed: 1.25, radius: 9, color: '#f0abfc', reward: 0, blockedBy: null,
+        slow: 0, slowT: 0, stunT: 0, burnDps: 0, burnT: 0, vuln: 0, vulnT: 0, shockT: 0, shred: 0, shredT: 0,
+      });
+    }
+  }
+}
+
+function damageUnit(entry, rawAtk) {
+  const u = entry.unit;
+  if (u.dead) return;
+  const stats = getUnitStats(entry);
+  const dmg = Math.max(1, rawAtk * (1 - stats.unitArmor));
+  u.hp -= dmg;
+  u.hitFlash = 0.14;
+  state.floats.push({ x: entry.x + (Math.random()-0.5)*10, y: entry.y - 26, text: `-${Math.round(dmg)}`, color: '#f87171', size: 10, life: 0.55 });
+  spawnBurst(entry.x, entry.y, 3, '#ef4444');
+  if (u.hp <= 0) {
+    u.hp = 0; u.dead = true;
+    spawnRing(entry.x, entry.y, 36, '#ef4444');
+    showToast(`${UNIT_MAP[u.defId].name} 阵亡！本波结束自动复活`);
+  }
+}
+
+function applyKnockback(enemy, dist) {
+  if (enemy.boss) dist *= 0.15;
+  if (enemy.blockedBy) return;
+  const cur = WAYPOINTS[Math.min(enemy.wp, WAYPOINTS.length - 1)];
+  const dx = cur.x - enemy.x, dy = cur.y - enemy.y, d = Math.hypot(dx, dy);
+  if (d > 2) { enemy.x += (dx/d)*Math.min(dist,d); enemy.y += (dy/d)*Math.min(dist,d); }
+}
+
+function fireWeapon(entry, stats, target, dmgScale = 1) {
+  const { unit } = entry;
+  const w = unit.weapon, wdef = stats.wdef;
+  unit.angle = Math.atan2(target.y - entry.y, target.x - entry.x);
+  unit.recoil = 5;
+  unit.shotCount++;
+  if (unit.lastTargetUid === target.uid) unit.spinStacks = Math.min(12, unit.spinStacks + 1);
+  else { unit.spinStacks = Math.floor(unit.spinStacks / 2); unit.lastTargetUid = target.uid; }
+
+  const forceCrit = (stats.udef.id === 'u_militia' && unit.shotCount % 5 === 0);
+  const dmgBase = stats.dmg * dmgScale;
+  const commonOpts = { stats, weapon: w, critChance: stats.critChance, critMult: stats.critMult, armorPen: stats.armorPen, forceCrit };
+
+  const mx = entry.x + Math.cos(unit.angle) * 20, my = entry.y + Math.sin(unit.angle) * 20;
+  spawnBurst(mx, my, 3, wdef.color);
+  if (['w_bolt_sniper','w_dmr','w_em_sniper','w_railgun'].includes(wdef.id)) {
+    state.beams.push({ x1: mx, y1: my, x2: target.x, y2: target.y, color: wdef.id === 'w_railgun' ? '#fde047' : wdef.color, width: wdef.id === 'w_railgun' ? 7 : 3, life: wdef.id === 'w_railgun' ? 0.28 : 0.16, kind: wdef.id === 'w_railgun' ? 'rail' : wdef.id === 'w_em_sniper' ? 'electric' : 'tracer' });
+  }
+
+  if (wdef.type === 'beam') {
+    target.slow = Math.max(target.slow, 0.4); target.slowT = 1.6;
+    dealDamage(target, dmgBase, commonOpts);
+    state.beams.push({ x1: entry.x, y1: entry.y, x2: target.x, y2: target.y, color: '#67e8f9', width: 4, life: 0.14 });
+    return;
+  }
+  if (wdef.type === 'chain') {
+    const visited = new Set([target.uid]);
+    let cur = target, lx = entry.x, ly = entry.y;
+    for (let i = 0; i < (wdef.chains || 4) && cur; i++) {
+      state.beams.push({ x1: lx, y1: ly, x2: cur.x, y2: cur.y, color: '#22d3ee', width: 3.5, life: 0.22, kind: 'lightning' });
+      cur.shockT = 2; dealDamage(cur, dmgBase * Math.pow(0.88, i), commonOpts);
+      lx = cur.x; ly = cur.y;
+      let next = null, nd = 135;
+      for (const o of state.enemies) if (o.hp > 0 && !visited.has(o.uid)) { const d = Math.hypot(o.x - cur.x, o.y - cur.y); if (d < nd) { nd = d; next = o; } }
+      if (next) visited.add(next.uid); cur = next;
+    }
+    return;
+  }
+  if (wdef.type === 'laser') {
+    state.beams.push({ x1: target.x, y1: 0, x2: target.x, y2: target.y, color: '#fde047', width: 11, life: 0.28, kind: 'satellite' });
+    spawnRing(target.x, target.y, 44, '#fde047');
+    dealDamage(target, dmgBase, { ...commonOpts, trueDmg: true });
+    return;
+  }
+  if (wdef.type === 'flame') {
+    for (let i = 0; i < 4; i++) {
+      const a = unit.angle + (Math.random() - 0.5) * 0.5;
+      state.particles.push({ x: mx, y: my, vx: Math.cos(a) * 190, vy: Math.sin(a) * 190, r: 5 + Math.random() * 4, color: Math.random() < 0.5 ? '#fb7185' : '#fb923c', life: 0.26 });
+    }
+    for (const o of state.enemies) {
+      if (o.hp > 0 && Math.hypot(o.x - entry.x, o.y - entry.y) <= stats.rangePx) {
+        o.burnDps = Math.max(o.burnDps, dmgBase * 0.6); o.burnT = 2.5;
+        dealDamage(o, dmgBase, commonOpts);
+      }
+    }
+    return;
+  }
+  if (wdef.type === 'mortar') {
+    state.projectiles.push({ x: entry.x, y: entry.y, startX: entry.x, startY: entry.y, tx: target.x, ty: target.y, t: 0, duration: Math.max(0.35, Math.hypot(target.x - entry.x, target.y - entry.y) / 380), type: 'mortar', dmg: dmgBase, splash: stats.splashPx, color: wdef.color, weapon: w, opts: commonOpts });
+    return;
+  }
+  if (wdef.type === 'rocket') {
+    const cnt = (wdef.rockets || 3) + (w && w.mods.includes('A') ? 2 : 0);
+    for (let i = 0; i < cnt; i++) {
+      const a = unit.angle + (Math.random() - 0.5) * 0.8;
+      state.projectiles.push({ x: entry.x, y: entry.y, vx: Math.cos(a)*140, vy: Math.sin(a)*140, targetUid: target.uid, homing: true, speed: wdef.speed, dmg: dmgBase, splash: stats.splashPx, color: wdef.color, life: 3, weapon: w, opts: commonOpts });
+    }
+    return;
+  }
+  if (wdef.type === 'orb') {
+    state.projectiles.push({ x: entry.x, y: entry.y, vx: Math.cos(unit.angle)*wdef.speed, vy: Math.sin(unit.angle)*wdef.speed, type: 'orb', dmg: dmgBase, splash: stats.splashPx, color: wdef.color, life: 2.6, pull: w && w.mods.includes('B'), hitTick: 0, weapon: w, opts: commonOpts });
+    return;
+  }
+
+  for (let p = 0; p < stats.pellets; p++) {
+    const off = stats.pellets > 1 ? (p - (stats.pellets - 1) / 2) * ((wdef.spread || 0.35) / stats.pellets) : 0;
+    const a = unit.angle + off;
+    state.projectiles.push({ x: mx, y: my, vx: Math.cos(a)*wdef.speed, vy: Math.sin(a)*wdef.speed, dmg: dmgBase, splash: stats.splashPx, pierce: stats.pierce, knockback: stats.knockback, color: wdef.color, life: 1.5, hit: new Set(), weapon: w, opts: commonOpts, slowOnHit: stats.slowOnHit });
+  }
+}
+
+// ===============================
+// 战斗主更新（含阻挡 & 敌人攻击）
+// ===============================
+function update(dt) {
+  if (state.phase === 'end') return;
+  for (const pt of state.particles) { pt.x += (pt.vx || 0) * dt; pt.y += (pt.vy || 0) * dt; pt.life -= dt; }
+  state.particles = state.particles.filter(pt => pt.life > 0);
+  if (state.phase === 'prep') {
+    if (state.autoWave && !state.pendingHexPick && !state.pendingModQueue.length) {
+      state.autoWaveTimer -= dt;
+      if (state.autoWaveTimer <= 0) startWave();
+    }
+    return;
+  }
+  if (state.phase !== 'battle') return;
+
+  const simDt = dt * state.speed;
+  state.waveTime += simDt;
+
+  if (state.spawnQueue.length > 0) {
+    state.spawnTimer -= simDt;
+    if (state.spawnTimer <= 0) {
+      const e = state.spawnQueue.shift();
+      state.enemies.push(e);
+      state.spawnTimer = e.delay || 0.5;
+    }
+  }
+
+  const boardUnits = getBoardUnits().filter(b => !b.unit.dead);
+
+  // 计算近战阻挡分配
+  const blockCounts = {};
+  for (const e of state.enemies) {
+    if (e.blockedBy) {
+      const holder = boardUnits.find(b => b.unit.uid === e.blockedBy);
+      if (!holder || Math.hypot(holder.x - e.x, holder.y - e.y) > 46) e.blockedBy = null;
+      else blockCounts[e.blockedBy] = (blockCounts[e.blockedBy] || 0) + 1;
+    }
+  }
+  for (const e of state.enemies) {
+    if (e.hp <= 0 || e.blockedBy || e.stealth) continue;
+    for (const b of boardUnits) {
+      const def = UNIT_MAP[b.unit.defId];
+      if (def.role !== 'melee' || def.block <= 0) continue;
+      if ((blockCounts[b.unit.uid] || 0) >= def.block) continue;
+      if (Math.hypot(b.x - e.x, b.y - e.y) <= 34) {
+        e.blockedBy = b.unit.uid;
+        blockCounts[b.unit.uid] = (blockCounts[b.unit.uid] || 0) + 1;
+        break;
+      }
+    }
+  }
+
+  // 更新敌人（移动 + 优先攻击近战，无近战则打其他角色）
+  for (const e of state.enemies) {
+    if (e.hp <= 0) continue;
+    if (e.burnT > 0) { e.burnT -= simDt; dealDamage(e, e.burnDps * simDt, { dot: true }); if (e.hp <= 0) continue; }
+    if (e.slowT > 0) e.slowT -= simDt; else e.slow = 0;
+    if (e.vulnT > 0) e.vulnT -= simDt; else e.vuln = 0;
+    if (e.shredT > 0) e.shredT -= simDt; else e.shred = 0;
+    if (e.shockT > 0) e.shockT -= simDt;
+    if (e.stunT > 0) { e.stunT -= simDt; continue; }
+
+    // 敌人索敌攻击（优先近战）
+    e.atkCd -= simDt;
+    let atkTarget = null;
+    if (e.blockedBy) atkTarget = boardUnits.find(b => b.unit.uid === e.blockedBy) || null;
+    if (!atkTarget) {
+      let bestMelee = null, bestOther = null, dM = 1e9, dO = 1e9;
+      for (const b of boardUnits) {
+        const d = Math.hypot(b.x - e.x, b.y - e.y);
+        const role = UNIT_MAP[b.unit.defId].role;
+        if (role === 'melee' && d <= 48 && d < dM) { dM = d; bestMelee = b; }
+        else if (d <= Math.max(e.atkRange, 64) && d < dO) { dO = d; bestOther = b; }
+      }
+      atkTarget = bestMelee || bestOther;
+    }
+    if (atkTarget && e.atkCd <= 0) {
+      e.atkCd = 1.15;
+      damageUnit(atkTarget, e.atk);
+    }
+
+    // 被阻挡时原地接战不前进
+    if (e.blockedBy) continue;
+
+    // 医疗无人机
+    if (e.healer) {
+      e.healCd -= simDt;
+      if (e.healCd <= 0) {
+        e.healCd = 2.6;
+        for (const o of state.enemies) if (o.hp > 0 && Math.hypot(o.x - e.x, o.y - e.y) < 110) o.hp = Math.min(o.maxHp, o.hp + o.maxHp * 0.08);
+        spawnRing(e.x, e.y, 48, '#4ade80');
+      }
+    }
+
+    const spd = e.speed * 64 * (1 - Math.min(0.65, e.slow)) * simDt;
+    const nextIdx = e.wp + 1;
+    if (nextIdx >= WAYPOINTS.length) {
+      e.hp = 0;
+      state.hp = Math.max(0, state.hp - (e.boss ? 5 : 1));
+      state.waveLeaked += 1;
+      if (state.hp <= 0) {
+        state.ended = true; state.phase = 'end';
+        document.getElementById('end-title').textContent = '防线失守';
+        document.getElementById('end-desc').textContent = `坚持到第 ${state.wave} 波。强化近战阻挡与配枪再来挑战！`;
+        document.getElementById('end-modal').classList.remove('hidden');
+        renderAll(); return;
+      }
+      continue;
+    }
+    const tw = WAYPOINTS[nextIdx];
+    const dx = tw.x - e.x, dy = tw.y - e.y, d = Math.hypot(dx, dy);
+    if (d <= spd) { e.x = tw.x; e.y = tw.y; e.wp = nextIdx; }
+    else { e.x += (dx / d) * spd; e.y += (dy / d) * spd; }
+  }
+
+  // 地雷
+  for (const m of state.mines) {
+    if (!m.armed) continue;
+    for (const e of state.enemies) {
+      if (e.hp > 0 && Math.hypot(e.x - m.x, e.y - m.y) < 28) {
+        m.armed = false; spawnRing(m.x, m.y, m.radius, '#f97316'); spawnBurst(m.x, m.y, 12, '#fbbf24');
+        for (const o of state.enemies) if (o.hp > 0 && Math.hypot(o.x - m.x, o.y - m.y) < m.radius) { o.shred = 0.25; o.shredT = 4; dealDamage(o, m.dmg, { armorPen: 0.3 }); }
+        break;
+      }
+    }
+  }
+
+  // 角色行动（攻击 / 辅助光环治疗）
+  for (const entry of boardUnits) {
+    const u = entry.unit;
+    u.recoil = Math.max(0, u.recoil - simDt * 30);
+    if (u.hitFlash > 0) u.hitFlash -= simDt;
+    if (u.overclockTimer > 0) u.overclockTimer -= simDt;
+    if (u.boostTimer > 0) u.boostTimer -= simDt;
+    u.skillTimer += simDt;
+
+    const udef = UNIT_MAP[u.defId];
+    // 辅助/指挥周期治疗附近友军
+    if (udef.role === 'support' && u.skillTimer >= 2.2) {
+      u.skillTimer = 0;
+      const healR = udef.id === 'u_commander' ? 2000 : 140;
+      const healAmt = 26 * Math.pow(1.4, u.star - 1);
+      for (const o of boardUnits) {
+        if (o.unit.hp < o.unit.maxHp && Math.hypot(o.x - entry.x, o.y - entry.y) <= healR) {
+          o.unit.hp = Math.min(o.unit.maxHp, o.unit.hp + healAmt);
+        }
+      }
+      if (u.defId === 'u_radar') {
+        spawnRing(entry.x, entry.y, 240, '#22d3ee');
+        for (const e of state.enemies) if (e.hp > 0) { e.stealth = false; e.vuln = 0.15; e.vulnT = 4; }
+      }
+      if (u.defId === 'u_instructor') {
+        spawnRing(entry.x, entry.y, 2 * TILE, '#a78bfa');
+        for (const o of boardUnits) if (Math.hypot(o.x - entry.x, o.y - entry.y) <= 2 * TILE) o.unit.boostTimer = 4;
+      }
+    }
+    if (u.defId === 'u_specops' && u.skillTimer >= 10) { u.skillTimer = 0; u.overclockTimer = 5; }
+
+    // 攻击（辅助角色仅微弱自卫攻击，主职责为光环/治疗）
+    const stats = getUnitStats(entry);
+    u.cd -= simDt;
+    if (u.cd <= 0 && (udef.role !== 'support' || u.defId === 'u_radar' || u.defId === 'u_commander')) {
+      const target = findTarget(entry, stats);
+      if (target) {
+        u.cd = 1 / Math.max(0.2, stats.rate);
+        fireWeapon(entry, stats, target, udef.role === 'support' ? 0.6 : 1);
+        if (stats.udef.doubleShot || (hasHex('h_double') && stats.udef.cost >= 4 && udef.role !== 'support')) {
+          fireWeapon(entry, stats, target, stats.udef.doubleShot ? 0.7 : 0.6);
+        }
+      }
+    }
+  }
+
+  // 自动炮塔
+  for (const tur of state.turrets) {
+    tur.cd -= simDt;
+    if (tur.cd <= 0) {
+      const t = state.enemies.find(e => e.hp > 0 && Math.hypot(e.x - tur.x, e.y - tur.y) < 190);
+      if (t) {
+        tur.cd = 0.45;
+        const a = Math.atan2(t.y - tur.y, t.x - tur.x);
+        state.projectiles.push({ x: tur.x, y: tur.y, vx: Math.cos(a)*480, vy: Math.sin(a)*480, dmg: 24 + state.wave * 5, color: '#38bdf8', life: 0.7, hit: new Set() });
+      }
+    }
+  }
+
+  // 投射物更新
+  for (const p of state.projectiles) {
+    p.life = (p.life ?? 1) - simDt;
+    if (p.type === 'mortar') {
+      p.t += simDt / p.duration;
+      const cl = Math.min(1, p.t);
+      p.x = p.startX + (p.tx - p.startX) * cl;
+      p.y = p.startY + (p.ty - p.startY) * cl;
+      if (p.t >= 1) {
+        p.life = 0; spawnRing(p.tx, p.ty, p.splash, '#ef4444'); spawnBurst(p.tx, p.ty, 12, '#f97316');
+        for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.tx, e.y - p.ty) < p.splash) dealDamage(e, p.dmg, p.opts || {});
+      }
+      continue;
+    }
+    if (p.type === 'orb') {
+      p.x += p.vx * simDt; p.y += p.vy * simDt; p.hitTick -= simDt;
+      if (p.hitTick <= 0) { p.hitTick = 0.25; for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.x, e.y - p.y) < p.splash) dealDamage(e, p.dmg * 0.5, p.opts || {}); }
+      continue;
+    }
+    if (p.homing) {
+      let t = state.enemies.find(e => e.uid === p.targetUid && e.hp > 0) || state.enemies.find(e => e.hp > 0);
+      if (t) { const a = Math.atan2(t.y - p.y, t.x - p.x); p.vx = Math.cos(a)*p.speed; p.vy = Math.sin(a)*p.speed; }
+      p.x += p.vx * simDt; p.y += p.vy * simDt;
+      if (t && Math.hypot(t.x - p.x, t.y - p.y) < t.radius + 10) {
+        p.life = 0; spawnRing(p.x, p.y, p.splash || 50, p.color);
+        for (const e of state.enemies) if (e.hp > 0 && Math.hypot(e.x - p.x, e.y - p.y) < (p.splash || 50)) dealDamage(e, p.dmg, p.opts || {});
+      }
+      continue;
+    }
+    p.x += p.vx * simDt; p.y += p.vy * simDt;
+    for (const e of state.enemies) {
+      if (e.hp <= 0 || p.hit.has(e.uid)) continue;
+      if (Math.hypot(e.x - p.x, e.y - p.y) < e.radius + 7) {
+        p.hit.add(e.uid);
+        if (p.knockback) applyKnockback(e, p.knockback);
+        if (p.slowOnHit) { e.slow = Math.max(e.slow, p.slowOnHit); e.slowT = 1.2; }
+        dealDamage(e, p.dmg, p.opts || {});
+        if ((p.pierce || 0) <= 0) { p.life = 0; break; }
+        p.pierce--;
+      }
+    }
+  }
+  state.projectiles = state.projectiles.filter(p => p.life > 0 && p.x > -40 && p.x < canvas.width + 40 && p.y > -40 && p.y < canvas.height + 40);
+  state.enemies = state.enemies.filter(e => e.hp > 0);
+  for (const b of state.beams) b.life -= simDt;
+  state.beams = state.beams.filter(b => b.life > 0);
+  for (const f of state.floats) { f.y -= 24 * simDt; f.life -= simDt; }
+  state.floats = state.floats.filter(f => f.life > 0);
+
+  if (!state.spawnQueue.length && !state.enemies.length) finishWave();
+}
+
+function spawnBurst(x, y, n, color) {
+  if (state.particles.length > 260) return;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 35 + Math.random() * 110;
+    state.particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, r: 2 + Math.random()*2.5, color, life: 0.24 + Math.random()*0.18 });
+  }
+}
+function spawnRing(x, y, r, color) {
+  state.particles.push({ kind: 'ring', x, y, r, maxR: r, color, life: 0.25, maxLife: 0.25, vx: 0, vy: 0 });
+}
+
+// ===============================
+// 渲染（硬核像素战场 + 等级闪彩光效）
+// ===============================
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const now = performance.now();
+
+  // 20×7 战场格子
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * TILE, y = r * TILE;
+      const isPath = PATH_SET.has(`${c},${r}`);
+      ctx.fillStyle = isPath ? '#1d2430' : ((c + r) % 2 === 0 ? '#0e141c' : '#0b1017');
+      ctx.fillRect(x, y, TILE, TILE);
+      ctx.strokeStyle = isPath ? 'rgba(246,196,54,0.14)' : 'rgba(148,163,184,0.08)';
+      ctx.strokeRect(x + 0.5, y + 0.5, TILE - 1, TILE - 1);
+      if (isPath) {
+        ctx.fillStyle = 'rgba(246,196,54,0.05)';
+        ctx.fillRect(x + 6, y + 6, TILE - 12, TILE - 12);
+      }
+    }
+  }
+
+  // 路径流光线
+  ctx.save();
+  ctx.strokeStyle = 'rgba(246,196,54,0.28)';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([8, 8]);
+  ctx.lineDashOffset = -now / 40;
+  ctx.beginPath();
+  WAYPOINTS.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.stroke();
+  ctx.restore();
+
+  // 起点终点
+  ctx.font = 'bold 11px Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#3ddc84'; ctx.fillText('IN', WAYPOINTS[0].x, WAYPOINTS[0].y + 4);
+  ctx.fillStyle = '#ef4444'; ctx.fillText('BASE', WAYPOINTS[WAYPOINTS.length - 1].x, WAYPOINTS[WAYPOINTS.length - 1].y + 4);
+
+  // 合法放置高亮（选中或拖拽角色时）
+  const activeUnitPick = (dragState && dragState.kind === 'unitBench')
+    ? state.unitBench.find(u => u.uid === dragState.uid)
+    : (dragState && dragState.kind === 'board')
+      ? state.board[dragState.key]
+      : (state.selected && state.selected.kind === 'unitBench')
+        ? state.unitBench.find(u => u.uid === state.selected.uid)
+        : null;
+
+  if (activeUnitPick) {
+    const def = UNIT_MAP[activeUnitPick.defId];
+    const col = def.role === 'melee' ? 'rgba(239,68,68,0.2)' : 'rgba(56,189,248,0.18)';
+    const stroke = def.role === 'melee' ? '#ef4444' : '#38bdf8';
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if (canPlaceUnitOnCell(activeUnitPick, c, r)) {
+          ctx.fillStyle = col;
+          ctx.fillRect(c * TILE + 2, r * TILE + 2, TILE - 4, TILE - 4);
+          if (hoverCell && hoverCell.c === c && hoverCell.r === r) {
+            ctx.strokeStyle = stroke; ctx.lineWidth = 2;
+            ctx.strokeRect(c * TILE + 2, r * TILE + 2, TILE - 4, TILE - 4);
+          }
+        }
+      }
+    }
+  } else if (hoverCell) {
+    ctx.strokeStyle = 'rgba(246,196,54,0.6)'; ctx.lineWidth = 2;
+    ctx.strokeRect(hoverCell.c * TILE + 1, hoverCell.r * TILE + 1, TILE - 2, TILE - 2);
+  }
+
+  // 射程圈（选中或悬停单位）
+  const focusKey = (state.selected && state.selected.kind === 'board') ? state.selected.key
+    : (hoverCell && state.board[`${hoverCell.c},${hoverCell.r}`]) ? `${hoverCell.c},${hoverCell.r}` : null;
+  if (focusKey && state.board[focusKey]) {
+    const [c, r] = focusKey.split(',').map(Number);
+    const entry = { c, r, x: c*TILE + TILE/2, y: r*TILE + TILE/2, unit: state.board[focusKey] };
+    const st = getUnitStats(entry);
+    ctx.save();
+    ctx.fillStyle = 'rgba(56,189,248,0.08)';
+    ctx.strokeStyle = 'rgba(56,189,248,0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(entry.x, entry.y, st.rangePx, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+
+  // 地雷
+  for (const m of state.mines) {
+    if (!m.armed) continue;
+    ctx.fillStyle = '#f97316'; ctx.fillRect(m.x - 6, m.y - 6, 12, 12);
+    ctx.strokeStyle = '#fde047'; ctx.lineWidth = 2; ctx.strokeRect(m.x - 6, m.y - 6, 12, 12);
+  }
+
+  // 炮塔
+  for (const tur of state.turrets) {
+    ctx.fillStyle = '#334155'; ctx.fillRect(tur.x - 8, tur.y - 8, 16, 16);
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.strokeRect(tur.x - 8, tur.y - 8, 16, 16);
+  }
+
+  // 棋盘角色（方形满幅像素头像 + 等级光效 + 血条 + 阻挡角标 + 武器角标）
+  for (const entry of getBoardUnits()) {
+    const { x, y, key, unit } = entry;
+    const udef = UNIT_MAP[unit.defId];
+    const isSel = state.selected && state.selected.kind === 'board' && state.selected.key === key;
+    const half = 24;
+
+    ctx.save();
+    if (unit.dead) ctx.globalAlpha = 0.32;
+
+    // 4费紫光 / 5费闪彩光效
+    if (udef.cost === 4 && !unit.dead) {
+      const pulse = 0.5 + 0.5 * Math.sin(now / 260);
+      ctx.strokeStyle = `rgba(192,132,252,${0.45 + 0.45 * pulse})`;
+      ctx.lineWidth = 6;
+      ctx.strokeRect(x - half - 2, y - half - 2, half * 2 + 4, half * 2 + 4);
+    } else if (udef.cost === 5 && !unit.dead) {
+      const hue = (now / 6) % 360;
+      ctx.strokeStyle = `hsl(${hue}, 95%, 65%)`;
+      ctx.lineWidth = 6;
+      ctx.strokeRect(x - half - 2, y - half - 2, half * 2 + 4, half * 2 + 4);
+    }
+
+    // 旋转枪管
+    if (unit.weapon && !unit.dead) {
+      const wdef = WEAPON_MAP[unit.weapon.defId];
+      ctx.save();
+      ctx.translate(x, y); ctx.rotate(unit.angle);
+      ctx.fillStyle = '#090c12'; ctx.fillRect(10 - unit.recoil, -5, 22, 10);
+      ctx.fillStyle = COST_COLORS[wdef.cost]; ctx.fillRect(11 - unit.recoil, -3, 19, 6);
+      ctx.restore();
+    }
+
+    // 头像本体
+    ctx.fillStyle = '#0e141c';
+    ctx.fillRect(x - half, y - half, half * 2, half * 2);
+    const uImg = loadSprite(unitImgSrc(unit.defId));
+    if (!drawSharpImg(uImg, x - half, y - half, half * 2)) {
+      ctx.font = '18px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(udef.icon, x, y);
+    }
+    // 受击闪红
+    if (unit.hitFlash > 0) {
+      ctx.fillStyle = 'rgba(239,68,68,0.45)';
+      ctx.fillRect(x - half, y - half, half * 2, half * 2);
+    }
+    // 边框
+    ctx.strokeStyle = isSel ? '#fff' : COST_COLORS[udef.cost];
+    ctx.lineWidth = isSel ? 3 : 2;
+    ctx.strokeRect(x - half, y - half, half * 2, half * 2);
+
+    // 职业色角标 (左上)
+    ctx.fillStyle = udef.role === 'melee' ? '#ef4444' : udef.role === 'ranged' ? '#38bdf8' : '#4ade80';
+    ctx.fillRect(x - half, y - half, 9, 9);
+
+    // 星级
+    ctx.font = 'bold 9px Consolas, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = '#f6c436';
+    ctx.fillText('★'.repeat(unit.star), x, y - half - 5);
+
+    // 血条 (底部内嵌)
+    const hpRatio = Math.max(0, unit.hp / Math.max(1, unit.maxHp));
+    ctx.fillStyle = '#05070b'; ctx.fillRect(x - half, y + half - 5, half * 2, 5);
+    ctx.fillStyle = hpRatio > 0.5 ? '#3ddc84' : hpRatio > 0.25 ? '#f6c436' : '#ef4444';
+    ctx.fillRect(x - half + 1, y + half - 4, (half * 2 - 2) * hpRatio, 3);
+
+    // 右下武器方标
+    if (unit.weapon) {
+      const wdef = WEAPON_MAP[unit.weapon.defId];
+      const wx = x + half - 18, wy = y + half - 23;
+      ctx.fillStyle = '#090c12'; ctx.fillRect(wx, wy, 18, 18);
+      drawSharpImg(loadSprite(weaponImgSrc(wdef.id)), wx, wy, 18);
+      ctx.strokeStyle = COST_COLORS[wdef.cost]; ctx.lineWidth = 1.5; ctx.strokeRect(wx, wy, 18, 18);
+    }
+    if (unit.dead) {
+      ctx.globalAlpha = 1; ctx.fillStyle = '#ef4444'; ctx.font = 'bold 11px sans-serif';
+      ctx.fillText('阵亡', x, y + 3);
+    }
+    ctx.restore();
+  }
+
+  // 敌人（方形锐利像素头像 + 血条）
+  for (const e of state.enemies) {
+    ctx.save();
+    if (e.stealth) ctx.globalAlpha = 0.4;
+    const sz = e.boss ? Math.max(42, e.radius * 1.8) : Math.max(28, e.radius * 2.1);
+    const ex = e.x - sz / 2, ey = e.y - sz / 2;
+    ctx.fillStyle = e.color; ctx.fillRect(ex, ey, sz, sz);
+    drawSharpImg(loadSprite(enemyImgSrc(e)), ex, ey, sz);
+    ctx.strokeStyle = e.stunT > 0 ? '#67e8f9' : e.burnT > 0 ? '#fb7185' : e.boss ? '#fde047' : e.heavy ? '#f97316' : '#e2e8f0';
+    ctx.lineWidth = e.boss ? 3 : 1.5;
+    ctx.strokeRect(ex, ey, sz, sz);
+    ctx.restore();
+
+    const bw = e.boss ? 54 : 28, bx = e.x - bw / 2, by = ey - 7;
+    ctx.fillStyle = '#05070b'; ctx.fillRect(bx, by, bw, 4);
+    ctx.fillStyle = e.boss ? '#ef4444' : '#3ddc84'; ctx.fillRect(bx, by, bw * Math.max(0, e.hp / e.maxHp), 4);
+  }
+
+  // 光束 & 投射物 & 像素粒子 & 飘字
+  for (const b of state.beams) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, b.life / 0.2));
+    ctx.strokeStyle = b.color; ctx.lineWidth = b.width;
+    ctx.beginPath();
+    if (b.kind === 'lightning' || b.kind === 'electric') {
+      ctx.moveTo(b.x1, b.y1);
+      for (let i = 1; i < 6; i++) {
+        const t = i / 6;
+        ctx.lineTo(b.x1 + (b.x2 - b.x1) * t + (Math.random() - 0.5) * 14, b.y1 + (b.y2 - b.y1) * t + (Math.random() - 0.5) * 14);
+      }
+      ctx.lineTo(b.x2, b.y2);
+    } else { ctx.moveTo(b.x1, b.y1); ctx.lineTo(b.x2, b.y2); }
+    ctx.stroke(); ctx.restore();
+  }
+  for (const p of state.projectiles) {
+    if (p.type === 'mortar') {
+      const arc = Math.sin(Math.min(1, p.t) * Math.PI) * 50;
+      ctx.strokeStyle = 'rgba(239,68,68,0.5)'; ctx.strokeRect(p.tx - 8, p.ty - 8, 16, 16);
+      ctx.fillStyle = '#ef4444'; ctx.fillRect(p.x - 4, p.y - arc - 4, 8, 8);
+    } else if (p.type === 'orb') {
+      ctx.fillStyle = '#c084fc'; ctx.fillRect(p.x - 7, p.y - 7, 14, 14);
+      ctx.fillStyle = '#f5d0fe'; ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+    } else {
+      ctx.fillStyle = p.color || '#fbbf24'; ctx.fillRect(p.x - 3, p.y - 2, 7, 4);
+    }
+  }
+  for (const pt of state.particles) {
+    ctx.save();
+    if (pt.kind === 'ring') {
+      const k = 1 - pt.life / pt.maxLife;
+      ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+      ctx.strokeStyle = pt.color; ctx.lineWidth = 2.5;
+      ctx.strokeRect(pt.x - pt.maxR * k, pt.y - pt.maxR * k, pt.maxR * k * 2, pt.maxR * k * 2);
+    } else {
+      ctx.globalAlpha = Math.max(0, pt.life / 0.4);
+      ctx.fillStyle = pt.color;
+      const sz = Math.max(2, Math.round(pt.r * 1.8));
+      ctx.fillRect(Math.round(pt.x - sz / 2), Math.round(pt.y - sz / 2), sz, sz);
+    }
+    ctx.restore();
+  }
+  for (const f of state.floats) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, f.life / 0.6);
+    ctx.font = `bold ${f.size}px Consolas, monospace`; ctx.textAlign = 'center';
+    ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y);
+    ctx.restore();
+  }
+}
+
+// ===============================
+// 全拖拽 + 点击 + 悬停交互系统
+// ===============================
+function getCanvasCell(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  const c = Math.floor(((clientX - rect.left) / rect.width) * COLS);
+  const r = Math.floor(((clientY - rect.top) / rect.height) * ROWS);
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return null;
+  return { c, r, x: (clientX - rect.left) * (canvas.width / rect.width), y: (clientY - rect.top) * (canvas.height / rect.height) };
+}
+
+function beginDrag(info, ev) {
+  dragState = { ...info, startX: ev.clientX, startY: ev.clientY, moved: false };
+  dragGhost.innerHTML = `<img src="${info.imgSrc}" alt="" />`;
+  dragGhost.style.left = `${ev.clientX}px`;
+  dragGhost.style.top = `${ev.clientY}px`;
+}
+
+function finishDropOnCell(drag, cell) {
+  if (!cell) return false;
+  const key = `${cell.c},${cell.r}`;
+  const targetUnit = state.board[key];
+  spawnRing(cell.c * TILE + TILE / 2, cell.r * TILE + TILE / 2, 32, '#f6c436');
+
+  if (drag.kind === 'weaponBench') {
+    if (!targetUnit) return false;
+    if (!canEquipWeaponOnUnit(targetUnit)) { showToast('辅助/指挥角色不能装备武器！'); return false; }
+    const w = state.weaponBench.find(x => x.uid === drag.uid);
+    if (!w) return false;
+    state.weaponBench = state.weaponBench.filter(x => x.uid !== w.uid);
+    if (targetUnit.weapon) state.weaponBench.push(targetUnit.weapon);
+    targetUnit.weapon = w;
+    state.selected = { kind: 'board', key };
+    recomputeSynergies();
+    showToast(`已装备 ${WEAPON_MAP[w.defId].name}`);
+    renderAll();
+    return true;
+  }
+
+  if (drag.kind === 'unitBench') {
+    const u = state.unitBench.find(x => x.uid === drag.uid);
+    if (!u || targetUnit) return false;
+    if (!canPlaceUnitOnCell(u, cell.c, cell.r)) {
+      showToast(UNIT_MAP[u.defId].role === 'melee' ? '近战角色必须放在路径格！' : '远程/辅助角色必须放在高台格！');
+      return false;
+    }
+    if (getBoardPop() >= getMaxPop()) { showToast(`人口已满 (${getBoardPop()}/${getMaxPop()})`); return false; }
+    state.unitBench = state.unitBench.filter(x => x.uid !== u.uid);
+    state.board[key] = u;
+    state.selected = { kind: 'board', key };
+    recomputeSynergies();
+    renderAll();
+    return true;
+  }
+
+  if (drag.kind === 'board') {
+    if (drag.key === key) return false;
+    const fromU = state.board[drag.key];
+    if (!fromU) return false;
+    const [fc, fr] = drag.key.split(',').map(Number);
+    if (!canPlaceUnitOnCell(fromU, cell.c, cell.r)) {
+      showToast(UNIT_MAP[fromU.defId].role === 'melee' ? '近战只能移动到路径格！' : '远程/辅助只能移动到高台格！');
+      return false;
+    }
+    if (targetUnit && !canPlaceUnitOnCell(targetUnit, fc, fr)) {
+      showToast('职业位置不匹配，无法交换！');
+      return false;
+    }
+    state.board[key] = fromU;
+    if (targetUnit) state.board[drag.key] = targetUnit;
+    else delete state.board[drag.key];
+    state.selected = { kind: 'board', key };
+    renderAll();
+    return true;
+  }
+  return false;
+}
+
+window.addEventListener('pointermove', (ev) => {
+  hoverCell = getCanvasCell(ev.clientX, ev.clientY);
+  if (dragState) {
+    if (!dragState.moved && Math.hypot(ev.clientX - dragState.startX, ev.clientY - dragState.startY) > 6) {
+      dragState.moved = true;
+      dragGhost.classList.remove('hidden');
+    }
+    if (dragState.moved) {
+      dragGhost.style.left = `${ev.clientX}px`;
+      dragGhost.style.top = `${ev.clientY}px`;
+    }
+  }
+});
+
+window.addEventListener('pointerup', (ev) => {
+  if (!dragState) return;
+  const d = dragState;
+  dragState = null;
+  dragGhost.classList.add('hidden');
+  if (d.moved) {
+    const cell = getCanvasCell(ev.clientX, ev.clientY);
+    if (cell) finishDropOnCell(d, cell);
+  }
+});
+
+canvas.addEventListener('pointerdown', (ev) => {
+  const cell = getCanvasCell(ev.clientX, ev.clientY);
+  if (!cell) return;
+  spawnRing(cell.x, cell.y, 20, '#38bdf8');
+  const key = `${cell.c},${cell.r}`;
+  const targetUnit = state.board[key];
+
+  // 点击备选流程
+  if (state.selected && state.selected.kind === 'weaponBench' && targetUnit) {
+    if (finishDropOnCell(state.selected, cell)) return;
+  }
+  if (state.selected && state.selected.kind === 'unitBench' && !targetUnit) {
+    if (finishDropOnCell(state.selected, cell)) return;
+  }
+  if (targetUnit) {
+    state.selected = { kind: 'board', key };
+    beginDrag({ kind: 'board', key, uid: targetUnit.uid, imgSrc: unitImgSrc(targetUnit.defId) }, ev);
+    renderAll();
+  } else {
+    state.selected = null;
+    renderAll();
+  }
+});
+
+// ===============================
+// UI 渲染（满幅像素卡面 + 等级光效）
+// ===============================
+function renderAll() {
+  renderTopbar(); renderSynergies(); renderBenches(); renderShop(); renderInspector();
+  document.getElementById('next-wave-info').innerHTML = getNextWaveSummary();
+}
+function getNextWaveSummary() {
+  const w = state.wave;
+  if (w > state.maxWaves) return '已通关！';
+  const b = BOSSES[w];
+  let s = b ? `<div class="boss-tag">BOSS：${b.name}</div><div style="margin-top:3px">HP ${b.hp.toLocaleString()} · 攻 ${b.atk}</div>` : '';
+  s += w <= 2 ? '步兵潮（近战卡口阻挡）' : w <= 4 ? '出现重甲兵（需狙击/重炮）' : w <= 7 ? '出现隐身怪（需侦察/雷达官）' : '全特性复合怪潮（×3强化）';
+  return s;
+}
+function renderTopbar() {
+  document.getElementById('hud-wave').innerHTML = `波次 <b>${Math.min(state.wave, state.maxWaves)}</b>/25`;
+  document.getElementById('hud-hp').textContent = state.hp;
+  document.getElementById('hud-gold').textContent = state.gold;
+  document.getElementById('hud-interest').textContent = `(+${calcInterest()})`;
+  document.getElementById('hud-pop').textContent = `${getBoardPop()}/${getMaxPop()}`;
+  document.getElementById('hud-hexes').innerHTML = state.hexes.map(id => `<span class="hex-badge ${HEX_MAP[id].tier}" title="${HEX_MAP[id].desc}">${HEX_MAP[id].name}</span>`).join('');
+  const bs = document.getElementById('btn-start-wave');
+  bs.disabled = state.phase !== 'prep' || state.pendingHexPick;
+  bs.textContent = state.phase === 'battle' ? '战斗中' : `开波 ${state.wave}`;
+  document.getElementById('btn-speed').textContent = `${state.speed}×`;
+}
+function renderSynergies() {
+  const rList = (id, kind, defs, counts, actives) => {
+    const el = document.getElementById(id);
+    const items = Object.values(defs).sort((a, b) => (actives[b.id] > 0) - (actives[a.id] > 0) || (counts[b.id] || 0) - (counts[a.id] || 0));
+    el.innerHTML = items.map(def => {
+      const cnt = counts[def.id] || 0, act = actives[def.id] || 0;
+      const isInsp = (state.selected && state.selected.kind === 'synergy' && state.selected.synKind === kind && state.selected.id === def.id)
+        || (hoverSynergy && hoverSynergy.kind === kind && hoverSynergy.id === def.id);
+      return `<div class="syn-item ${act > 0 ? 'active' : ''} ${isInsp ? 'inspected' : ''}" data-syn-kind="${kind}" data-syn-id="${def.id}" style="--syn-color:${def.color}">
+        <div class="syn-top"><span style="color:${act > 0 ? def.color : '#cbd5e1'}">${def.id}</span><span class="syn-count">${cnt}</span></div>
+        <div class="syn-tiers">${def.thresholds.map(t => t === act ? `<b>${t}</b>` : t).join('/')}</div>
+      </div>`;
+    }).join('');
+    el.querySelectorAll('.syn-item').forEach(node => {
+      const synKind = node.dataset.synKind;
+      const synId = node.dataset.synId;
+      node.addEventListener('pointerenter', () => {
+        hoverSynergy = { kind: synKind, id: synId };
+        renderInspector();
+      });
+      node.addEventListener('pointerleave', () => {
+        if (hoverSynergy && hoverSynergy.kind === synKind && hoverSynergy.id === synId) {
+          hoverSynergy = null;
+          renderInspector();
+        }
+      });
+      node.addEventListener('click', () => {
+        state.selected = { kind: 'synergy', synKind, id: synId };
+        renderSynergies();
+        renderInspector();
+      });
+    });
+  };
+  rList('unit-synergies', 'unit', UNIT_TRAITS, state.syn.unitCounts, state.syn.unitActive);
+  rList('weapon-synergies', 'weapon', WEAPON_TRAITS, state.syn.weaponCounts, state.syn.weaponActive);
+}
+
+function renderBenches() {
+  document.getElementById('unit-bench-count').textContent = state.unitBench.length;
+  const ub = document.getElementById('unit-bench'); ub.innerHTML = '';
+  for (const u of state.unitBench) {
+    const def = UNIT_MAP[u.defId];
+    const isSel = state.selected && state.selected.kind === 'unitBench' && state.selected.uid === u.uid;
+    const card = document.createElement('div');
+    card.className = `mini-card tier-${def.cost} ${isSel ? 'selected' : ''}`;
+    card.innerHTML = `
+      <img class="full-art" src="${unitImgSrc(def.id)}" alt="" />
+      <div class="card-top-overlay"><span class="role-dot ${def.role}"></span><span class="stars-gold">${'★'.repeat(u.star)}</span></div>
+      <div class="card-bot-overlay"><span class="card-name-sm">${def.name}</span><span class="card-sub-sm">${def.traits.join('·')}</span></div>`;
+    card.addEventListener('pointerdown', (ev) => {
+      state.selected = { kind: 'unitBench', uid: u.uid };
+      beginDrag({ kind: 'unitBench', uid: u.uid, imgSrc: unitImgSrc(def.id) }, ev);
+      renderAll();
+    });
+    ub.appendChild(card);
+  }
+
+  document.getElementById('weapon-bench-count').textContent = state.weaponBench.length;
+  const wb = document.getElementById('weapon-bench'); wb.innerHTML = '';
+  for (const w of state.weaponBench) {
+    const def = WEAPON_MAP[w.defId];
+    const isSel = state.selected && state.selected.kind === 'weaponBench' && state.selected.uid === w.uid;
+    const card = document.createElement('div');
+    card.className = `mini-card tier-${def.cost} ${isSel ? 'selected' : ''}`;
+    card.innerHTML = `
+      <img class="full-art" src="${weaponImgSrc(def.id)}" alt="" />
+      <div class="card-top-overlay"><span style="color:${COST_COLORS[def.cost]}">${def.cost}费</span><span class="stars-gold">${'★'.repeat(w.star)}</span></div>
+      <div class="card-bot-overlay"><span class="card-name-sm">${def.name}</span><span class="card-sub-sm">${def.traits.join('·')}</span></div>`;
+    card.addEventListener('pointerdown', (ev) => {
+      state.selected = { kind: 'weaponBench', uid: w.uid };
+      beginDrag({ kind: 'weaponBench', uid: w.uid, imgSrc: weaponImgSrc(def.id) }, ev);
+      renderAll();
+    });
+    wb.appendChild(card);
+  }
+}
+
+function renderShop() {
+  const upCost = getLevelUpCost(state.level);
+  document.getElementById('levelup-cost').textContent = upCost ? `${upCost}金` : '已满';
+  document.getElementById('btn-levelup').disabled = !upCost || state.gold < upCost;
+  document.getElementById('refresh-cost').textContent = state.freeRefreshes > 0 ? `免(${state.freeRefreshes})` : '2金';
+  document.getElementById('btn-lock').classList.toggle('btn-active', state.locked);
+  document.getElementById('btn-lock').textContent = state.locked ? '已锁' : '锁店';
+  const odds = getShopOdds(state.level);
+  document.getElementById('odds-strip').innerHTML = odds.map((o, i) => `<span style="color:${COST_COLORS[i+1]}">${o}</span>`).join('/');
+
+  const box = document.getElementById('shop-slots'); box.innerHTML = '';
+  state.shop.forEach((slot, idx) => {
+    const def = slot.kind === 'unit' ? UNIT_MAP[slot.defId] : WEAPON_MAP[slot.defId];
+    const imgSrc = slot.kind === 'unit' ? unitImgSrc(def.id) : weaponImgSrc(def.id);
+    const statLine = slot.kind === 'unit'
+      ? `HP${def.hp} 甲${Math.round(def.armor*100)}%${def.block ? ` 挡${def.block}` : ''}`
+      : `伤${def.dmg} 速${def.rate} 距${def.range}`;
+    const card = document.createElement('div');
+    card.className = `shop-card tier-${def.cost} ${slot.sold ? 'sold' : ''}`;
+    card.innerHTML = `
+      <img class="full-art" src="${imgSrc}" alt="" />
+      <div class="shop-overlay-top">
+        <span class="shop-type ${slot.kind}">${slot.kind === 'unit' ? ROLE_LABELS[def.role] : '武器'}</span>
+        <span class="shop-price">${slot.cost}金</span>
+      </div>
+      <div class="shop-overlay-bot">
+        <div class="shop-name-lg"><span>${def.name}</span><span style="color:${COST_COLORS[def.cost]};font-size:10px">${def.cost}费</span></div>
+        <div class="shop-traits-lg">${def.traits.join(' · ')}</div>
+        <div class="shop-stat-lg">${statLine}</div>
+      </div>`;
+    card.onclick = () => buyShopSlot(idx);
+    box.appendChild(card);
+  });
+}
+
+function renderInspector() {
+  const el = document.getElementById('inspector-body');
+  const synTarget = hoverSynergy || (state.selected && state.selected.kind === 'synergy' ? { kind: state.selected.synKind, id: state.selected.id } : null);
+  if (synTarget) {
+    const isUnit = synTarget.kind === 'unit';
+    const def = isUnit ? UNIT_TRAITS[synTarget.id] : WEAPON_TRAITS[synTarget.id];
+    if (def) {
+      const cnt = (isUnit ? state.syn.unitCounts[def.id] : state.syn.weaponCounts[def.id]) || 0;
+      const act = (isUnit ? state.syn.unitActive[def.id] : state.syn.weaponActive[def.id]) || 0;
+      const members = (isUnit ? UNITS : WEAPONS).filter(m => m.traits.includes(def.id));
+      el.className = 'insp-card';
+      el.innerHTML = `
+        <div class="insp-name" style="color:${def.color}">${isUnit ? '角色羁绊' : '武器羁绊'} · ${def.id}</div>
+        <div class="insp-stat"><span>当前数量 / 档位</span><b>${cnt}（${def.thresholds.map(t => t === act ? `[${t}]` : t).join('/')}）</b></div>
+        <div class="insp-stat"><span>计数规则</span><b>${isUnit ? '同名不重复' : '允许同名叠加'}</b></div>
+        <div class="insp-skill">${def.desc}</div>
+        <div style="font-size:10px;color:#8b9bb2;margin-top:2px">包含成员 (${members.length})：</div>
+        <div class="syn-member-grid">${members.map(m => `
+          <div class="syn-member tier-${m.cost}" title="${m.name} (${m.cost}费)">
+            <img src="${isUnit ? unitImgSrc(m.id) : weaponImgSrc(m.id)}" alt="" />
+            <span>${m.name}</span>
+          </div>`).join('')}
+        </div>`;
+      return;
+    }
+  }
+  if (!state.selected) { el.className = 'inspector-empty'; el.textContent = '悬停或点击左侧羁绊、角色或武器查看详情'; return; }
+  el.className = 'insp-card';
+  if (state.selected.kind === 'board' || state.selected.kind === 'unitBench') {
+    const isBoard = state.selected.kind === 'board';
+    const unit = isBoard ? state.board[state.selected.key] : state.unitBench.find(u => u.uid === state.selected.uid);
+    if (!unit) { state.selected = null; el.textContent = ''; return; }
+    const def = UNIT_MAP[unit.defId];
+    const sv = sellValue(def.cost, unit.star);
+    let armorTxt = `${Math.round(def.armor * 100)}%`;
+    let extraStats = '';
+    if (isBoard) {
+      const [c, r] = state.selected.key.split(',').map(Number);
+      const st = getUnitStats({ c, r, x: c*TILE+TILE/2, y: r*TILE+TILE/2, unit });
+      armorTxt = `${Math.round(st.unitArmor * 100)}%`;
+      extraStats = `<div class="insp-stat"><span>伤害 / 攻速</span><b>${Math.round(st.dmg)} / ${st.rate.toFixed(1)}</b></div>
+                    <div class="insp-stat"><span>射程</span><b>${(st.rangePx/TILE).toFixed(1)}格</b></div>`;
+    }
+    el.innerHTML = `
+      <div class="insp-head">
+        <div class="insp-icon tier-${def.cost}"><img src="${unitImgSrc(def.id)}" alt="" /></div>
+        <div><div class="insp-name">${def.name}</div><div class="insp-stars">${'★'.repeat(unit.star)}</div>
+        <div class="insp-role role-${def.role}">${ROLE_LABELS[def.role]}</div></div>
+      </div>
+      <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
+      <div class="insp-stat"><span>生命 / 护甲</span><b>${Math.round(unit.hp)}/${unit.maxHp} · ${armorTxt}</b></div>
+      ${def.block ? `<div class="insp-stat"><span>阻挡数量</span><b>${def.block} 人</b></div>` : ''}
+      ${extraStats}
+      <div class="insp-skill">${def.skill}</div>
+      ${unit.weapon ? `<div class="insp-weapon-box"><div class="insp-weapon-row"><img class="insp-w-thumb" src="${weaponImgSrc(unit.weapon.defId)}" /><div><b style="color:${COST_COLORS[WEAPON_MAP[unit.weapon.defId].cost]}">${WEAPON_MAP[unit.weapon.defId].name}</b> ${'★'.repeat(unit.weapon.star)}</div></div></div>` : ''}
+      <div class="insp-actions">
+        ${isBoard && unit.weapon ? `<button class="btn" id="btn-unequip">卸枪</button>` : ''}
+        ${isBoard ? `<button class="btn" id="btn-to-bench">撤回</button>` : ''}
+        <button class="btn btn-danger" id="btn-sell">卖+${sv}金</button>
+      </div>`;
+    const bu = document.getElementById('btn-unequip');
+    if (bu) bu.onclick = () => { state.weaponBench.push(unit.weapon); unit.weapon = null; recomputeSynergies(); renderAll(); };
+    const bt = document.getElementById('btn-to-bench');
+    if (bt) bt.onclick = () => { if (state.unitBench.length >= 10) return showToast('备战席已满'); delete state.board[state.selected.key]; state.unitBench.push(unit); state.selected = null; recomputeSynergies(); renderAll(); };
+    document.getElementById('btn-sell').onclick = () => {
+      if (unit.weapon) state.weaponBench.push(unit.weapon);
+      state.gold += sv;
+      if (isBoard) delete state.board[state.selected.key];
+      else state.unitBench = state.unitBench.filter(u => u.uid !== unit.uid);
+      state.selected = null; recomputeSynergies(); renderAll();
+    };
+  } else if (state.selected.kind === 'weaponBench') {
+    const w = state.weaponBench.find(x => x.uid === state.selected.uid);
+    if (!w) { state.selected = null; el.textContent = ''; return; }
+    const def = WEAPON_MAP[w.defId];
+    const sv = sellValue(def.cost, w.star);
+    el.innerHTML = `
+      <div class="insp-head">
+        <div class="insp-icon tier-${def.cost}"><img src="${weaponImgSrc(def.id)}" alt="" /></div>
+        <div><div class="insp-name">${def.name}</div><div class="insp-stars">${'★'.repeat(w.star)}</div></div>
+      </div>
+      <div class="insp-traits">${def.traits.map(t => `<span class="trait-chip">${t}</span>`).join('')}</div>
+      <div class="insp-stat"><span>伤害 / 射速</span><b>${def.dmg} / ${def.rate}</b></div>
+      <div class="insp-stat"><span>射程</span><b>${def.range}格</b></div>
+      <div class="insp-skill">A：${def.mods.A.name}(${def.mods.A.desc})<br>B：${def.mods.B.name}(${def.mods.B.desc})<br>3★：${def.star3Desc}</div>
+      <div class="insp-actions"><button class="btn btn-danger" id="btn-sell-w">卖+${sv}金</button></div>`;
+    document.getElementById('btn-sell-w').onclick = () => { state.gold += sv; state.weaponBench = state.weaponBench.filter(x => x.uid !== w.uid); state.selected = null; renderAll(); };
+  }
+}
+
+function renderCodex(tab = 'units') {
+  const body = document.getElementById('codex-body');
+  if (tab === 'units') {
+    body.innerHTML = UNITS.map(u => `<div class="codex-item tier-${u.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${unitImgSrc(u.id)}" /><div><div class="codex-item-head"><span>${u.name} (${u.cost}费)</span><span class="insp-role role-${u.role}">${ROLE_LABELS[u.role]}</span></div><div class="codex-item-desc">HP${u.hp} 甲${Math.round(u.armor*100)}%${u.block ? ` 挡${u.block}` : ''} · ${u.traits.join('·')}<br>${u.skill}</div></div></div></div>`).join('');
+  } else if (tab === 'weapons') {
+    body.innerHTML = WEAPONS.map(w => `<div class="codex-item tier-${w.cost}"><div class="codex-item-row"><img class="codex-thumb" src="${weaponImgSrc(w.id)}" /><div><div class="codex-item-head"><span>${w.name} (${w.cost}费)</span><span class="muted">${w.traits.join('·')}</span></div><div class="codex-item-desc">A:${w.mods.A.name}(${w.mods.A.desc}) | B:${w.mods.B.name}(${w.mods.B.desc})<br>3★：${w.star3Desc}</div></div></div></div>`).join('');
+  } else if (tab === 'hexes') {
+    body.innerHTML = HEXES.map(h => `<div class="codex-item"><div class="codex-item-head"><span>${h.name}</span><span class="muted">${h.tier}</span></div><div class="codex-item-desc">${h.desc}</div></div>`).join('');
+  } else {
+    body.innerHTML = [...Object.values(UNIT_TRAITS), ...Object.values(WEAPON_TRAITS)].map(t => `<div class="codex-item"><div class="codex-item-head"><span style="color:${t.color}">${t.id}</span><span>${t.thresholds.join('/')}</span></div><div class="codex-item-desc">${t.desc}</div></div>`).join('');
+  }
+}
+
+let toastTimer = null;
+function showToast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.add('hidden'), 1900); }
+function showBanner(msg) { const el = document.getElementById('wave-banner'); el.textContent = msg; el.classList.remove('hidden'); setTimeout(() => el.classList.add('hidden'), 2000); }
+
+// 按钮绑定
+document.getElementById('btn-start-wave').onclick = startWave;
+document.getElementById('btn-speed').onclick = () => { state.speed = state.speed === 1 ? 2 : 1; renderTopbar(); };
+document.getElementById('chk-auto').onchange = (e) => { state.autoWave = e.target.checked; if (state.autoWave && state.phase === 'prep') state.autoWaveTimer = 0.8; };
+document.getElementById('btn-levelup').onclick = () => {
+  const cost = getLevelUpCost(state.level);
+  if (!cost || state.gold < cost) return;
+  state.gold -= cost; state.level += 1; showToast(`人口上限提升至 ${getMaxPop()}`); renderAll();
+};
+document.getElementById('btn-refresh').onclick = () => {
+  if (state.freeRefreshes > 0) state.freeRefreshes--;
+  else if (state.gold >= 2) state.gold -= 2;
+  else return showToast('金币不足');
+  rollShop(true); renderShop(); renderTopbar();
+};
+document.getElementById('btn-lock').onclick = () => { state.locked = !state.locked; renderShop(); };
+document.getElementById('btn-codex').onclick = () => { renderCodex('units'); document.getElementById('codex-modal').classList.remove('hidden'); };
+document.getElementById('btn-close-codex').onclick = () => document.getElementById('codex-modal').classList.add('hidden');
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => { document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); renderCodex(btn.dataset.tab); };
+});
+document.getElementById('btn-restart').onclick = () => { document.getElementById('end-modal').classList.add('hidden'); initGame(); };
+
+function initGame() {
+  preloadAllSprites();
+  state = createInitialState();
+  // 初始阵容：近战盾卫(路径阻挡) + 远程哨兵(高台配制式步枪)
+  const melee = makeUnitInst('u_militia', 1);
+  state.board['6,2'] = melee;
+  const ranged = makeUnitInst('u_sentry', 1);
+  ranged.weapon = makeWeaponInst('w_rifle', 1);
+  state.board['5,2'] = ranged;
+  rollShop(true);
+  recomputeSynergies();
+  renderAll();
+}
+
+let lastTs = performance.now(), uiTimer = 0;
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - lastTs) / 1000);
+  lastTs = ts;
+  update(dt);
+  draw();
+  uiTimer += dt;
+  if (uiTimer >= 0.15) {
+    uiTimer = 0;
+    renderTopbar();
+    if (state.phase === 'battle' && state.selected && state.selected.kind === 'board') renderInspector();
+  }
+  requestAnimationFrame(loop);
+}
+
+installInputGuards();
+initGame();
+requestAnimationFrame(loop);

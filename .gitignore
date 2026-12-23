@@ -1,0 +1,14 @@
+# 临时测试预览与旧样张目录
+assets/ai_test/
+assets/svg_test/
+assets/pixel_test/
+assets/pixel_test_40/
+assets/pixel_test_80/
+assets/pixel_test_real/
+art_preview.html
+pixel_preview.html
+pixel_preview_40.html
+pixel_preview_80.html
+pixel_preview_real.html
+.DS_Store
+Thumbs.db
