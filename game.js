@@ -1800,13 +1800,17 @@ function draw() {
     if (unit.weapon) {
       const wdef = WEAPON_MAP[unit.weapon.defId];
       const isHoverUnit = hoverCell && hoverCell.c === entry.c && hoverCell.r === entry.r;
-      const wsz = isHoverUnit ? 38 : 18;
-      const wx = isHoverUnit ? x - wsz / 2 : x + half - 18;
-      const wy = isHoverUnit ? y - half - wsz - 4 : y + half - 23;
-      ctx.fillStyle = '#090c12'; ctx.fillRect(wx, wy, wsz, wsz);
+      const wsz = isHoverUnit ? 72 : 18;
+      const wx = isHoverUnit ? Math.max(4, Math.min(canvas.width - wsz - 4, x - wsz / 2)) : x + half - 18;
+      const wy = isHoverUnit ? (y - half - wsz - 18 < 2 ? y + half + 6 : y - half - wsz - 18) : y + half - 23;
+      ctx.fillStyle = '#090c12'; ctx.fillRect(wx - 2, wy - 2, wsz + 4, wsz + 4 + (isHoverUnit ? 14 : 0));
       drawSharpImg(loadSprite(weaponImgSrc(wdef.id)), wx, wy, wsz);
       ctx.strokeStyle = unit.weapon.star === 3 ? `hsl(${(now/4)%360},95%,65%)` : unit.weapon.star === 2 ? '#e2e8f0' : '#cd7f32';
-      ctx.lineWidth = isHoverUnit ? 2.5 : 1.5; ctx.strokeRect(wx, wy, wsz, wsz);
+      ctx.lineWidth = isHoverUnit ? 2.5 : 1.5; ctx.strokeRect(wx - 2, wy - 2, wsz + 4, wsz + 4 + (isHoverUnit ? 14 : 0));
+      if (isHoverUnit) {
+        ctx.fillStyle = '#f6c436'; ctx.font = 'bold 10px Consolas, monospace'; ctx.textAlign = 'center';
+        ctx.fillText(`${wdef.name} ${'★'.repeat(unit.weapon.star)}`, wx + wsz / 2, wy + wsz + 10);
+      }
     }
     if (unit.dead) {
       ctx.globalAlpha = 1; ctx.fillStyle = '#ef4444'; ctx.font = 'bold 11px sans-serif';
